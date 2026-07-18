@@ -42,20 +42,38 @@ app = FastAPI(title="nori-molmoact2")
 _model = None
 _processor = None
 _lock = threading.Lock()  # single GPU: serialize predict_action calls
+_load_error: Optional[str] = None  # set if the background load failed
+
+
+def _load_model() -> None:
+    """Load weights in a background thread so the HTTP port is up immediately.
+
+    MolmoAct2 is ~21GB — a blocking startup event would keep the port dark for
+    minutes and a HuggingFace Space health-probe would kill the container as
+    unhealthy before the model ever finishes loading. /health reports progress.
+    """
+    global _model, _processor, _load_error
+    try:
+        proc = AutoProcessor.from_pretrained(REPO_ID, trust_remote_code=True)
+        model = (
+            AutoModelForImageTextToText.from_pretrained(
+                REPO_ID, trust_remote_code=True, dtype=DTYPE
+            )
+            .to("cuda")
+            .eval()
+        )
+        _processor, _model = proc, model
+        print(f"[molmoact2] loaded {REPO_ID} dtype={DTYPE}", flush=True)
+    except Exception as exc:  # surface load failures via /health instead of a dead port
+        _load_error = f"{type(exc).__name__}: {exc}"
+        print(f"[molmoact2] LOAD FAILED — {_load_error}", flush=True)
 
 
 @app.on_event("startup")
-def _load() -> None:
-    global _model, _processor
+def _startup() -> None:
     if not AUTH_TOKEN:
         raise RuntimeError("NORI_INFER_TOKEN must be set (bearer token for /act)")
-    _processor = AutoProcessor.from_pretrained(REPO_ID, trust_remote_code=True)
-    _model = (
-        AutoModelForImageTextToText.from_pretrained(REPO_ID, trust_remote_code=True, dtype=DTYPE)
-        .to("cuda")
-        .eval()
-    )
-    print(f"[molmoact2] loaded {REPO_ID} dtype={DTYPE}", flush=True)
+    threading.Thread(target=_load_model, name="molmoact2-load", daemon=True).start()
 
 
 class ActRequest(BaseModel):
@@ -78,7 +96,9 @@ def _decode(b64: str) -> np.ndarray:
 
 @app.get("/health")
 def health() -> dict:
-    return {"ok": _model is not None, "repo": REPO_ID, "dtype": str(DTYPE)}
+    status = "ready" if _model is not None else ("error" if _load_error else "loading")
+    return {"ok": _model is not None, "status": status, "error": _load_error,
+            "repo": REPO_ID, "dtype": str(DTYPE)}
 
 
 @app.post("/act", response_model=ActResponse)
@@ -86,7 +106,8 @@ def act(req: ActRequest, authorization: Optional[str] = Header(None)) -> ActResp
     if authorization != f"Bearer {AUTH_TOKEN}":
         raise HTTPException(status_code=401, detail="bad or missing bearer token")
     if _model is None:
-        raise HTTPException(status_code=503, detail="model not loaded yet")
+        detail = f"model load failed: {_load_error}" if _load_error else "model not loaded yet"
+        raise HTTPException(status_code=503, detail=detail)
     if len(req.images) < 1:
         raise HTTPException(status_code=422, detail="need at least one camera image")
     images = [_decode(b) for b in req.images]
