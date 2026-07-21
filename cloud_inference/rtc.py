@@ -83,6 +83,20 @@ def guidance_weight(tau: float, max_weight: float) -> float:
     return float(min(w, max_weight))
 
 
+def feasible(delay: int, horizon: int, execution_horizon: int) -> bool:
+    """RTC needs d <= s <= H - d. Past that the frozen prefix and the free tail
+    overlap and the guidance is not well defined — better to skip RTC for that
+    request than to emit a silently wrong chunk."""
+    return 0 <= delay <= execution_horizon <= horizon - delay
+
+
+def pick_execution_horizon(delay: int, horizon: int) -> Optional[int]:
+    """Smallest feasible s that leaves the guided band some room, or None if the
+    delay is too large for this horizon (d > H/2)."""
+    s = min(max(delay + 4, delay), horizon - delay)
+    return s if feasible(delay, horizon, s) else None
+
+
 class RTCState:
     """Per-session guidance target, kept in the model's NORMALIZED action space.
 
@@ -116,24 +130,49 @@ class RTCState:
         return out
 
 
-def install_rtc(model, state: RTCState):
-    """Monkeypatch the model's Euler flow loop to apply RTC guidance.
+def _flow_owner(model):
+    """Find the object that actually owns the flow loop.
 
-    Returns the original bound method so the caller can restore it. The patched loop
-    is a no-op (bit-identical to upstream) whenever `state` has no target, so leaving
-    it installed costs nothing when RTC is off."""
-    original = model._run_action_flow_loop
+    `_run_action_flow_loop`, `_require_action_expert` and `_mask_action_dim_tensor`
+    are all methods of MolmoAct2Model, while what you load from the Hub is a
+    MolmoAct2ForConditionalGeneration that HOLDS one as `.model`. Patching the
+    outer wrapper raises AttributeError at load time and takes the whole server
+    down, so resolve the owner instead of assuming it."""
+    for cand in (model, getattr(model, "model", None), getattr(model, "base_model", None)):
+        if cand is not None and hasattr(cand, "_run_action_flow_loop"):
+            return cand
+    return None
+
+
+def install_rtc(model, state: RTCState):
+    """Monkeypatch the flow loop to apply RTC guidance.
+
+    Returns the original bound method, or None if the loop could not be located —
+    NEVER raises. A diagnostic feature must not be able to stop the model from
+    loading; without the patch the server simply serves un-guided chunks.
+
+    The patched loop is a no-op (bit-identical to upstream) whenever `state` has no
+    target, so leaving it installed costs nothing when RTC is off."""
+    owner = _flow_owner(model)
+    if owner is None:
+        return None
+    original = owner._run_action_flow_loop
 
     def guided_loop(inputs, steps: int) -> torch.Tensor:
         trajectory = inputs.trajectory
         target = state.target(trajectory)
         if target is None:
-            return original(inputs, steps)
+            # No usable prefix (first call of a session, or the previous chunk is
+            # fully consumed). Run upstream verbatim — but still CAPTURE the output,
+            # or the next call has nothing to guide toward.
+            out = original(inputs, steps)
+            state.prev = out.detach()
+            return out
 
-        action_expert = model._require_action_expert()
+        action_expert = owner._require_action_expert()
         dt = 1.0 / steps
         pad = inputs.action_dim_is_pad
-        mask_enabled = model.config.mask_action_dim_padding
+        mask_enabled = owner.config.mask_action_dim_padding
         W = prefix_weights(state.delay, state.execution_horizon,
                            trajectory.shape[1], state.schedule)
         W = W.to(trajectory.device, trajectory.dtype).view(1, -1, 1)
@@ -148,7 +187,7 @@ def install_rtc(model, state: RTCState):
                     context=inputs.context,
                     modulation=inputs.modulations[idx],
                 )
-                velocity = model._mask_action_dim_tensor(
+                velocity = owner._mask_action_dim_tensor(
                     velocity, action_dim_is_pad=pad, enabled=mask_enabled
                 )
                 x1 = x_t + (1.0 - tau) * velocity          # predicted clean sample
@@ -158,13 +197,14 @@ def install_rtc(model, state: RTCState):
             w = guidance_weight(tau, state.max_guidance_weight)
             # + (not -): our velocity points toward DATA -- see SIGN NOTE above.
             velocity = (velocity + w * corr).detach()
-            trajectory = model._mask_action_dim_tensor(
+            trajectory = owner._mask_action_dim_tensor(
                 trajectory.detach() + dt * velocity, action_dim_is_pad=pad, enabled=mask_enabled
             )
             state.applied += 1
+        state.prev = trajectory.detach()
         return trajectory
 
-    model._run_action_flow_loop = guided_loop
+    owner._run_action_flow_loop = guided_loop
     return original
 
 
