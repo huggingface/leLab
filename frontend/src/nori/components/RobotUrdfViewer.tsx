@@ -127,6 +127,10 @@ const DEFAULT_FINISH: Finish = { roughness: 0.78, metalness: 0.06 };
 type MaterialsDoc = {
   materials?: Record<string, { roughness?: number; metallic?: number }>;
   assign?: Record<string, string>;
+  // URDF material name -> materials.yaml material, for links that mix surfaces
+  // (e.g. the two-tone chest on torso_shell_link). Same precedence as the SDG
+  // renderer: a per-visual material binding beats the per-link one.
+  assign_by_urdf_material?: Record<string, string>;
 };
 
 /**
@@ -169,8 +173,10 @@ function buildFinishLookup(
       : DEFAULT_FINISH;
   };
   const fallback = finishFor(doc.assign.default);
+  const byMaterial = doc.assign_by_urdf_material ?? {};
   return (link: string, material: string) =>
     MATERIAL_FINISHES[material] ??
+    (byMaterial[material] ? finishFor(byMaterial[material]) : undefined) ??
     FINISH_OVERRIDES[link] ??
     (doc.assign?.[link] ? finishFor(doc.assign[link]) : fallback);
 }
