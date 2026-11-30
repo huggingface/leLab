@@ -1,8 +1,14 @@
-// NORI: download a cloud dataset to your own machine for offline training.
-// Enqueues the backend export job (worker snapshots the dataset from HF, tars it
-// to S3, mints a short-lived presigned GET), polls it to DONE, then hands the user
-// the bytes. "Copy link" covers Colab / a remote GPU box (wget the presigned URL).
-// Bytes go S3 -> client directly, never through lelab.
+// NORI: download a cloud dataset -- or an original robot recording -- to your own
+// machine. Enqueues the backend export job (worker snapshots the artifact from HF,
+// tars it to S3, mints a short-lived presigned GET), polls it to DONE, then hands
+// the user the bytes. "Copy link" covers Colab / a remote GPU box (wget the
+// presigned URL). Bytes go S3 -> client directly, never through lelab.
+//
+// ONE modal for both kinds, because it is literally one endpoint: POST
+// /nori/datasets/{id}/export takes kind=lerobot AND kind=raw_bundle (a recording
+// is a dataset_upload_sessions row too). `kind` here only changes the wording --
+// a recording is NOT a trainable LeRobot dataset, so promising a ready-to-train
+// folder would be a lie. If you add a third kind, change the copy, not the flow.
 //
 // TWO download paths, by capability:
 //   * STREAMING (Chromium): showSaveFilePicker + fetch, so the user picks the
@@ -42,11 +48,15 @@ const POLL_MS = 2500;
 
 export function ExportModal({
   dataset,
+  kind = "lerobot",
   onClose,
 }: {
   dataset: { session_id: string; label: string };
+  /** What is being packaged. Drives the copy only — see the note at the top. */
+  kind?: "lerobot" | "raw_bundle";
   onClose: () => void;
 }) {
+  const isRecording = kind === "raw_bundle";
   const { baseUrl, fetchWithHeaders } = useApi();
   const [phase, setPhase] = useState<"preparing" | "ready" | "saving" | "error">("preparing");
   const [job, setJob] = useState<ExportJob | null>(null);
@@ -124,7 +134,10 @@ export function ExportModal({
     setAttempt((a) => a + 1);
   }, []);
 
-  const suggestedName = `${dataset.label.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "") || "dataset"}.tar.gz`;
+  // `.tar`, NOT `.tar.gz`: exports stopped being gzipped on 2026-11-30 (gzip cost
+  // ~12x the time for 5-8% on video, which is already compressed). Naming a plain
+  // tar `.tar.gz` makes the user's `tar -xzf` fail with "not in gzip format".
+  const suggestedName = `${dataset.label.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "") || (isRecording ? "recording" : "dataset")}.tar`;
 
   // Plain browser download (Downloads folder, or the browser's own save prompt).
   // No CORS needed — it's a navigation; S3's Content-Disposition supplies the name.
@@ -147,7 +160,7 @@ export function ExportModal({
     try {
       handle = await pick({
         suggestedName,
-        types: [{ description: "gzipped tar", accept: { "application/gzip": [".tar.gz", ".tgz"] } }],
+        types: [{ description: "tar archive", accept: { "application/x-tar": [".tar"] } }],
       });
     } catch {
       return; // user dismissed the picker — not an error
@@ -209,14 +222,18 @@ export function ExportModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
       <div className="w-full max-w-md rounded-[20px] bg-card p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-start justify-between">
-          <h2 className="text-lg font-bold text-nori-h14131a">Download dataset</h2>
+          <h2 className="text-lg font-bold text-nori-h14131a">
+            {isRecording ? "Download recording" : "Download dataset"}
+          </h2>
           <button onClick={onClose} className="text-muted-foreground hover:text-nori-h14131a" aria-label="Close">
             <X className="h-5 w-5" />
           </button>
         </div>
         <p className="mt-1 text-sm text-muted-foreground">
-          <span className="font-medium text-nori-h14131a">{dataset.label}</span> as a LeRobot dataset
-          (.tar.gz) — train on it offline.
+          <span className="font-medium text-nori-h14131a">{dataset.label}</span>{" "}
+          {isRecording
+            ? "as the original recording (.tar) — camera video plus telemetry, exactly as the robot captured it."
+            : "as a LeRobot dataset (.tar) — train on it offline."}
         </p>
 
         {phase === "preparing" && (
@@ -225,7 +242,7 @@ export function ExportModal({
             <p className="text-sm text-muted-foreground">
               {stage === "PENDING"
                 ? "Queued — waiting for a worker to pick this up."
-                : "Packaging in your cloud — this can take a few minutes for a large dataset."}
+                : `Packaging in your cloud — this can take a few minutes for a large ${isRecording ? "recording" : "dataset"}.`}
             </p>
             <p className="text-xs text-muted-foreground [font-variant-numeric:tabular-nums]">
               {Math.floor(elapsed / 60)}m {String(elapsed % 60).padStart(2, "0")}s elapsed
@@ -295,8 +312,9 @@ export function ExportModal({
               {streamable
                 ? "“Save to a folder” shows progress and lets you choose the location. “Download” uses your browser’s download manager, which can resume if the connection drops — better for very large files."
                 : "Saves to your browser’s downloads folder."}{" "}
-              The archive extracts to a ready-to-train LeRobotDataset (a README inside shows how to
-              load it).
+              {isRecording
+                ? "The archive extracts to the raw episode folders (camera video + telemetry/action logs). It is not a trainable dataset — assemble it in Nori Cloud for that."
+                : "The archive extracts to a ready-to-train LeRobotDataset (a README inside shows how to load it)."}
             </p>
           </div>
         )}

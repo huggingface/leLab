@@ -582,7 +582,12 @@ const MyStuff = () => {
     );
   }, []);
   const [assembleOpen, setAssembleOpen] = useState(false);
-  const [exporting, setExporting] = useState<{ session_id: string; label: string } | null>(null); // dataset being downloaded
+  // Dataset OR recording being downloaded — one modal, one endpoint (a recording
+  // is a dataset_upload_sessions row with kind=raw_bundle, and the backend has
+  // exported those since fd788d5); `kind` only picks the wording.
+  const [exporting, setExporting] = useState<
+    { session_id: string; label: string; kind: "lerobot" | "raw_bundle" } | null
+  >(null);
   const [deleting, setDeleting] = useState<LibraryDataset | null>(null); // pending delete confirmation
   const [alsoUnpublish, setAlsoUnpublish] = useState(false); // "also remove from marketplace" (published items)
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -1135,6 +1140,21 @@ const MyStuff = () => {
 
     const actions = (promoted || failed) && (
       <div className="flex items-center gap-1">
+        {/* `promoted`, not `deletable`: downloading needs the cloud copy to exist,
+            which is exactly what PROMOTED means. A failed upload has no bytes in
+            the cloud to package (the backend would 409 "not ready"), and a
+            mid-assembly recording is fine to download -- assembly only reads. */}
+        {promoted && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() =>
+              setExporting({ session_id: b.session_id, label: recordingName(b), kind: "raw_bundle" })
+            }
+          >
+            <Download className="mr-1 h-3.5 w-3.5" /> Download
+          </Button>
+        )}
         <Button
           size="sm"
           variant="ghost"
@@ -1687,7 +1707,7 @@ const MyStuff = () => {
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => setExporting({ session_id: d.session_id, label: d.label })}
+                      onClick={() => setExporting({ session_id: d.session_id, label: d.label, kind: "lerobot" })}
                     >
                       <Download className="mr-1 h-3.5 w-3.5" /> Download
                     </Button>
@@ -1899,7 +1919,7 @@ const MyStuff = () => {
       )}
 
       {exporting && (
-        <ExportModal dataset={exporting} onClose={() => setExporting(null)} />
+        <ExportModal dataset={exporting} kind={exporting.kind} onClose={() => setExporting(null)} />
       )}
 
       {assembleOpen && (
