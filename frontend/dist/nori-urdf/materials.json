@@ -5,6 +5,11 @@
       "roughness": 0.733,
       "metallic": 0.0
     },
+    "tpu_mat": {
+      "base_color": "#121212FF",
+      "roughness": 0.85,
+      "metallic": 0.0
+    },
     "body_mat": {
       "base_color": "#1A1A1AFF",
       "roughness": 0.45,
@@ -15,6 +20,10 @@
       "roughness": 0.35,
       "metallic": 1.0
     }
+  },
+  "assign_by_urdf_material": {
+    "nori_gripper_tpu": "tpu_mat",
+    "nori_arm_plastic": "arm_mat"
   },
   "assign": {
     "default": "arm_mat",
