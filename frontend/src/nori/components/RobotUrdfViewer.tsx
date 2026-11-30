@@ -201,6 +201,107 @@ const rewriteMeshUrl = (url: string): string => {
  * is exactly what made the default view start absurdly zoomed out (the element
  * ships a fov-75 camera parked at z=-10, i.e. ~8x the robot's height away).
  */
+/**
+ * The lit eyes on the face screen — app-only visuals.
+ *
+ * The CAD head (Nov 2026 model) carries a plain screen slab and no eyes, and the
+ * robot's own description deliberately stays CAD-only. So the app adds the two
+ * eye boxes itself, on head_link, with the URDF's `nori_eye` material name: the
+ * styling pass below then gives them exactly the glow the old stand-in eyes had
+ * (emissive past the bloom threshold, on the bloom layer).
+ *
+ * Placed on the CAD screen's VISIBLE window (what the bezel leaves showing,
+ * measured in head_link): window 165 x 97 mm centred z = 22 mm, front face
+ * x = 72.2 mm. Each eye is a pill - a stadium, semicircles top and bottom -
+ * extruded a few mm with a fine bevel, standing just proud of the screen.
+ * A description that already has eyes (the older stand-in model) is left alone.
+ *
+ * Tune live from the URL, in millimetres: ?eyeW=20&eyeH=50&eyeSep=65&eyeZ=22
+ * (the bloom strength is ?eye=, above).
+ */
+const APP_EYES = "nori_app_eyes";
+const SCREEN_FRONT_X = 0.0722;
+
+function eyeGeometryOverrides() {
+  const params =
+    typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
+  const mm = (key: string, fallback: number) => {
+    const v = Number(params.get(key));
+    return params.has(key) && Number.isFinite(v) && v > 0 ? v / 1000 : fallback / 1000;
+  };
+  return {
+    width: mm("eyeW", 20),
+    height: mm("eyeH", 50),
+    separation: mm("eyeSep", 65),
+    z: params.has("eyeZ") && Number.isFinite(Number(params.get("eyeZ")))
+      ? Number(params.get("eyeZ")) / 1000
+      : 0.022,
+    depth: mm("eyeD", 4),
+    proud: 0.0015,
+  };
+}
+
+/** A pill (stadium) in the head's y-z plane, extruded along +x, centred on the origin. */
+function pillGeometry(width: number, height: number, depth: number) {
+  const r = Math.min(width, height) / 2;
+  const straight = Math.max(height - 2 * r, 0) / 2;
+  // Bevel grows the outline outward; shrink the drawn outline to compensate so
+  // the finished eye is the requested size.
+  const bevel = Math.min(0.0006, r * 0.25);
+  const rr = r - bevel;
+  const shape = new THREE.Shape();
+  shape.moveTo(rr, -straight);
+  shape.lineTo(rr, straight);
+  shape.absarc(0, straight, rr, 0, Math.PI, false);
+  shape.lineTo(-rr, -straight);
+  shape.absarc(0, -straight, rr, Math.PI, 2 * Math.PI, false);
+  const geometry = new THREE.ExtrudeGeometry(shape, {
+    depth: Math.max(depth - 2 * bevel, 0.0002),
+    bevelEnabled: true,
+    bevelThickness: bevel,
+    bevelSize: bevel,
+    bevelSegments: 3,
+    curveSegments: 24,
+  });
+  // Shape (u, v) and extrusion w  ->  head (y, z) and x: a cyclic axis swap,
+  // so no mirroring and the faces keep their winding.
+  geometry.applyMatrix4(new THREE.Matrix4().set(0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1));
+  geometry.computeBoundingBox();
+  const box = geometry.boundingBox!;
+  geometry.translate(-(box.min.x + box.max.x) / 2, 0, 0);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+function addAppEyes(robot: THREE.Object3D) {
+  let hasEyes = false;
+  robot.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (obj.name === APP_EYES) hasEyes = true;
+    if (!mesh.isMesh) return;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    if (mats.some((m) => m?.name === "nori_eye")) hasEyes = true;
+  });
+  const head = robot.getObjectByName("head_link");
+  if (hasEyes || !head) return;
+  const eye = eyeGeometryOverrides();
+  const eyes = new THREE.Group();
+  eyes.name = APP_EYES;
+  const geometry = pillGeometry(eye.width, eye.height, eye.depth);
+  // Front face just proud of the screen; the rest sits recessed into it.
+  const x = SCREEN_FRONT_X + eye.proud - eye.depth / 2;
+  for (const y of [eye.separation / 2, -eye.separation / 2]) {
+    // Phong + the URDF material name, like urdf-loader's own meshes, so the
+    // styling pass treats these exactly as it treated the description's eyes.
+    const material = new THREE.MeshPhongMaterial({ color: new THREE.Color(0.99, 0.99, 0.99) });
+    material.name = "nori_eye";
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(x, y, eye.z);
+    eyes.add(mesh);
+  }
+  head.add(eyes);
+}
+
 function styleAndFrame(
   viewer: URDFViewerElement,
   finishFor: (link: string, material: string) => Finish,
@@ -211,6 +312,7 @@ function styleAndFrame(
   const eyeIntensity = lightingOverrides().eye;
   const robot = viewer.robot;
   if (!robot) return;
+  addAppEyes(robot);
 
   // Colour comes from the URDF's own <material> elements — the description is the
   // source of truth, so the model looks the same here, in RViz, and in Isaac.
