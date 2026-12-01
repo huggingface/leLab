@@ -28,13 +28,7 @@ import {
   Circle,
   Camera,
   ShieldQuestion,
-  ChevronRight,
 } from "lucide-react";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import { useToast } from "@/hooks/use-toast";
 import Logo from "@/components/Logo";
 import PortDetectionButton from "@/components/ui/PortDetectionButton";
@@ -494,6 +488,9 @@ const Calibration = () => {
   const [existingConfigs, setExistingConfigs] = useState<string[]>([]);
   useEffect(() => {
     let cancelled = false;
+    // Drop the previous arm's files immediately, so a leader file is not offered
+    // as the follower's calibration while the new list is loading.
+    setExistingConfigs([]);
     fetchWithHeaders(`${baseUrl}/calibration-configs/${deviceType}`)
       .then((r) => r.json())
       .then((d) => {
@@ -511,6 +508,8 @@ const Calibration = () => {
   }, [deviceType, baseUrl, fetchWithHeaders, calibrationStatus.calibration_active]);
 
   const configField = deviceType === "robot" ? "follower_config" : "leader_config";
+  const offerExisting =
+    !calibrationStatus.calibration_active && existingConfigs.length > 0;
 
   const linkExistingConfig = async (filename: string) => {
     if (!robotName) return;
@@ -689,10 +688,45 @@ const Calibration = () => {
               <Separator className="bg-slate-700" />
 
               <div className="flex flex-col gap-3">
+                {offerExisting && (
+                  <div className="space-y-2">
+                    <p className="text-xs text-slate-400">
+                      Uses a calibration already on this computer for this arm.
+                    </p>
+                    <Select
+                      value={
+                        robot && existingConfigs.includes(robot[configField])
+                          ? robot[configField]
+                          : ""
+                      }
+                      onValueChange={linkExistingConfig}
+                      disabled={!robotName}
+                    >
+                      <SelectTrigger
+                        aria-label="Select an existing calibration file"
+                        className="bg-slate-700 border-slate-600 text-white rounded-md"
+                      >
+                        <SelectValue placeholder="Select an existing calibration file" />
+                      </SelectTrigger>
+                      <SelectContent className="bg-slate-800 border-slate-700 text-white">
+                        {existingConfigs.map((file) => (
+                          <SelectItem key={file} value={file} className="hover:bg-slate-700">
+                            {file.replace(/\.json$/, "")}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
                 {!calibrationStatus.calibration_active ? (
                   <Button
                     onClick={handleStartCalibration}
-                    className="w-full bg-blue-600 hover:bg-blue-700 text-white rounded-full py-6 text-lg"
+                    variant={offerExisting ? "outline" : "default"}
+                    className={
+                      offerExisting
+                        ? "w-full rounded-full py-6 text-lg"
+                        : "w-full bg-blue-600 hover:bg-blue-700 text-white rounded-full py-6 text-lg"
+                    }
                     disabled={!robotName || !deviceType || !port}
                     data-tour="calibration-start"
                   >
@@ -709,44 +743,6 @@ const Calibration = () => {
                     Cancel Calibration
                   </Button>
                 )}
-                {!calibrationStatus.calibration_active &&
-                  existingConfigs.length > 0 && (
-                    <Collapsible>
-                      <CollapsibleTrigger className="group flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-white transition-colors">
-                        <ChevronRight className="w-3.5 h-3.5 transition-transform group-data-[state=open]:rotate-90" />
-                        Advanced
-                      </CollapsibleTrigger>
-                      <CollapsibleContent className="pt-2 space-y-2">
-                        <p className="text-xs text-slate-400">
-                          Links a calibration file already on this computer to
-                          this arm, so you do not have to calibrate again.
-                        </p>
-                        <Select
-                          value={
-                            robot && existingConfigs.includes(robot[configField])
-                              ? robot[configField]
-                              : ""
-                          }
-                          onValueChange={linkExistingConfig}
-                          disabled={!robotName}
-                        >
-                          <SelectTrigger
-                            aria-label="Select an existing calibration file"
-                            className="bg-slate-700 border-slate-600 text-white rounded-md"
-                          >
-                            <SelectValue placeholder="Select an existing calibration file" />
-                          </SelectTrigger>
-                          <SelectContent className="bg-slate-800 border-slate-700 text-white">
-                            {existingConfigs.map((file) => (
-                              <SelectItem key={file} value={file} className="hover:bg-slate-700">
-                                {file.replace(/\.json$/, "")}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </CollapsibleContent>
-                    </Collapsible>
-                  )}
               </div>
 
               {robot && (
