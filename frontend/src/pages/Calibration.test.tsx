@@ -16,6 +16,11 @@ vi.mock("react-router-dom", () => ({
 }));
 vi.mock("@/components/recording/CameraConfiguration", () => ({ default: () => null }));
 vi.mock("@/components/ui/PortDetectionModal", () => ({ default: () => null }));
+vi.mock("@/components/ui/collapsible", () => ({
+  Collapsible: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  CollapsibleTrigger: ({ children }: { children: React.ReactNode }) => <button type="button">{children}</button>,
+  CollapsibleContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+}));
 vi.mock("@/components/ui/select", () => ({
   Select: ({
     value,
@@ -72,7 +77,6 @@ let root: Root;
 let container: HTMLDivElement;
 
 const buttons = () => Array.from(container.querySelectorAll("button"));
-const useButton = () => buttons().find((button) => button.textContent?.includes("Use "));
 const fileSelect = () =>
   Array.from(container.querySelectorAll("select")).find((select) =>
     Array.from(select.options).some((option) => option.value.endsWith(".json"))
@@ -129,11 +133,10 @@ test("one existing file is a dropdown that links it without a port", async () =>
   scenario.configs = [{ filename: "my_awesome_leader_arm.json" }];
   await renderPage();
 
-  expect(useButton()).toBeUndefined();
+  expect(container.textContent).toContain("A USB port is not included in the calibration file");
   const select = fileSelect() as HTMLSelectElement;
   expect(select).toBeTruthy();
   expect(select.disabled).toBe(false);
-  expect(Array.from(select.options).some((option) => option.text === "my_awesome_leader_arm")).toBe(true);
 
   await act(async () => {
     select.value = "my_awesome_leader_arm.json";
@@ -143,21 +146,19 @@ test("one existing file is a dropdown that links it without a port", async () =>
   const post = mocks.fetcher.mock.calls.find(
     ([url, init]) => String(url).endsWith("/robots/so101") && init?.method === "POST"
   );
-  expect(post).toBeTruthy();
   expect(JSON.parse(String(post![1].body))).toEqual({ leader_config: "my_awesome_leader_arm.json" });
+  expect(container.textContent).toContain("Completed");
 });
 
-test("several existing files use a dropdown above Start Calibration", async () => {
+test("several existing files use the same dropdown", async () => {
   scenario.configs = [
     { filename: "my_awesome_leader_arm.json" },
     { filename: "other_leader.json" },
   ];
   await renderPage();
 
-  expect(useButton()).toBeUndefined();
   const select = fileSelect();
   expect(select).toBeTruthy();
-
   await act(async () => {
     select!.value = "other_leader.json";
     select!.dispatchEvent(new Event("change", { bubbles: true }));
@@ -169,15 +170,16 @@ test("several existing files use a dropdown above Start Calibration", async () =
   expect(JSON.parse(String(post![1].body))).toEqual({ leader_config: "other_leader.json" });
 });
 
-test("an arm already linked to its only file still shows that file in the dropdown", async () => {
+test("an arm already linked to its file shows that file and Completed", async () => {
   scenario.robot.leader_config = "my_awesome_leader_arm.json";
-  // Both sides filled keeps the page on the leader. An empty follower would
-  // switch Device Type to the follower before this assertion runs.
   scenario.robot.follower_config = "follower.json";
   scenario.configs = [{ filename: "my_awesome_leader_arm.json" }];
   await renderPage();
 
-  expect(useButton()).toBeUndefined();
   expect(fileSelect()?.value).toBe("my_awesome_leader_arm.json");
-  expect(buttons().some((button) => button.textContent?.includes("Start Calibration"))).toBe(true);
+  const start = buttons().find((button) => button.textContent?.includes("Start Calibration")) as HTMLButtonElement;
+  expect(start.disabled).toBe(true);
+  expect(start.getAttribute("aria-hidden")).toBe("true");
+  expect(container.textContent).toContain("Completed");
+  expect(container.textContent).toContain("A USB port is not included in the calibration file");
 });
