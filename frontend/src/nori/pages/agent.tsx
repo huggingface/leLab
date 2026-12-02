@@ -550,7 +550,11 @@ const Agent = () => {
                         onChange={(e) => tune({ continueS: Math.max(CONTINUE_S.min, Math.min(CONTINUE_S.max, Number(e.target.value) || 0)) })}
                         className="w-14 rounded border border-nori-h14131a/12 bg-nori-hfffdf7 px-1 py-0.5" aria-label="Seconds to hold for the next instruction" /> s
                     </label>
-                    <label className="flex items-center gap-1.5" title="Include saved facts and advice from earlier runs on this robot in the agent's prompt.">
+                    <label className="flex items-center gap-1.5" title="Include saved facts about this robot in the agent's prompt.">
+                      <input type="checkbox" checked={settings.useFacts} onChange={(e) => tune({ useFacts: e.target.checked })} />
+                      use facts
+                    </label>
+                    <label className="flex items-center gap-1.5" title="Include saved advice from earlier runs on this robot in the agent's prompt.">
                       <input type="checkbox" checked={settings.useLearnedEntries} onChange={(e) => tune({ useLearnedEntries: e.target.checked })} />
                       use learned entries
                     </label>

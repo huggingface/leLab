@@ -56,6 +56,7 @@ export interface AgentSettings {
   homeFirst: boolean;
   allowBase: boolean;
   recordEpisode: boolean;
+  useFacts: boolean;
   useLearnedEntries: boolean;
   learn: boolean;                // the agent writes its end-of-run report into the robot's memory
   primitives: Primitives;
@@ -66,7 +67,7 @@ export interface AgentSettings {
 export const DEFAULT_SETTINGS: AgentSettings = {
   model: MODELS[0].id, effort: "medium", modelSpeed: "standard", harness: "nori",
   speed: 0.3, llmCalls: 80, seconds: 900, tableZ: "", depthModel: DEPTH_MODELS[0].id, worldMap: false, showThinking: true,
-  stopOnClose: true, homeFirst: true, allowBase: false, recordEpisode: true, useLearnedEntries: true, learn: true, primitives: "position", continueS: 0,
+  stopOnClose: true, homeFirst: true, allowBase: false, recordEpisode: true, useFacts: true, useLearnedEntries: true, learn: true, primitives: "position", continueS: 0,
 };
 
 const KEY = "nori_agent_settings";
@@ -74,7 +75,10 @@ const clamp = (v: number, r: { min: number; max: number }) => Math.min(r.max, Ma
 
 export function loadSettings(): AgentSettings {
   try {
-    const s = { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") } as AgentSettings;
+    const saved = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    const s = { ...DEFAULT_SETTINGS, ...saved } as AgentSettings;
+    // Before the facts checkbox, the learned entries setting controlled both.
+    s.useFacts = saved?.useFacts ?? s.useLearnedEntries;
     const primitives = PRIMITIVES.some((p) => p.id === s.primitives) ? s.primitives : DEFAULT_SETTINGS.primitives;
     const model = MODELS.find((m) => m.id === s.model)?.id ?? DEFAULT_SETTINGS.model;
     const effort = EFFORTS.includes(s.effort) ? s.effort : DEFAULT_SETTINGS.effort;
@@ -106,7 +110,7 @@ export function taskFields(s: AgentSettings, saved?: HarnessSnapshot): Pick<Star
     budget: { seconds: clamp(s.seconds, SECONDS), llm_calls: clamp(s.llmCalls, LLM_CALLS) },
     constraints: {
       operator_presence: s.stopOnClose, home: s.homeFirst, allow_base: s.allowBase, record_episode: s.recordEpisode, learn: s.learn,
-      use_learned_entries: s.useLearnedEntries,
+      use_facts: s.useFacts, use_learned_entries: s.useLearnedEntries,
       speed_factor: clamp(s.speed, SPEED), ...depth, show_thinking: s.showThinking,
       model: s.model, reasoning_effort: s.effort, model_speed: s.modelSpeed, harness: s.harness,
       // Older workers validate primitives before opening the robot but ignore the harness field.
