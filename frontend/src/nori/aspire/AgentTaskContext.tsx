@@ -62,7 +62,7 @@ export const AgentTaskProvider = ({ children }: { children: ReactNode }) => {
       reading = true;
       void api.task(task.id).then((r) => {
         if (stale) return;
-        if (r.authored_harness || r.constraints?.harness === "authored" || r.constraints?.harness === "codex") {
+        if (r.authored_harness || r.constraints?.harness === "authored" || r.constraints?.harness === "codex" || r.constraints?.harness === "codex-iteration-loop") {
           try {
             if (!owner) throw new Error("Waiting for account");
             archiveTaskHarness(owner, r);

@@ -5,6 +5,20 @@ import type { TaskEvent } from "@/nori/aspire/api";
 const ev = (n: number, type: string, rest: Record<string, unknown> = {}): TaskEvent => ({ n, type, ...rest });
 
 describe("toRows", () => {
+  it("keeps phase endings inside the iteration transcript", () => {
+    const rows = toRows("inspect", [
+      ev(0, "iteration_phase", { phase: "attempt", attempt: 1 }),
+      ev(1, "codex_tool", { name: "exec_command", preview: "read_frame" }),
+      ev(2, "iteration_phase_end", { phase: "attempt", status: "done" }),
+      ev(3, "iteration_review", { attempt: 1, revision: 2, label: "failure", reason: "Use a fresh frame." }),
+      ev(4, "done", { attempts: 1, summary: "Reviewed 1 of 1 attempts. Latest verdict: failure." }),
+    ]);
+    expect(rows.slice(1).map(r => r.kind)).toEqual(["info", "info", "info", "info", "end"]);
+    expect(rows[2]).toMatchObject({ text: "Codex · exec_command read_frame" });
+    expect(rows[4]).toMatchObject({ text: expect.stringContaining("Use a fresh frame.") });
+    expect(rows[5]).toMatchObject({ text: "Reviewed 1 of 1 attempts. Latest verdict: failure." });
+  });
+
   it("renders the executor's event stream as a transcript, pairing step_start with its step", () => {
     const rows = toRows("pick up the can", [
       ev(0, "queued"), ev(1, "claimed"),

@@ -46,6 +46,14 @@ export function saveHarness(owner: string, id: string, label: string, snapshot: 
   window.dispatchEvent(new Event(HARNESSES_CHANGED));
 }
 
+export function importCodexHarness(owner: string, model: string, json: string): string {
+  const entry = parse(json, model);
+  if (entry?.snapshot.interface !== "codex-toolbox-v1") throw new Error("Choose a Codex harness JSON exported for the selected model.");
+  const id = crypto.randomUUID();
+  saveHarness(owner, id, entry.label, entry.snapshot);
+  return id;
+}
+
 export async function copyHarness(owner: string, model: string, id: string) {
   const entry = parse(localStorage.getItem(prefix(owner, model) + id), model);
   if (!entry) throw new Error("Harness is unavailable.");
@@ -63,7 +71,7 @@ export function listHarnesses(owner: string, model: string, harness: "authored" 
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(group)) continue;
     const entry = parse(localStorage.getItem(key), model);
-    if (entry && entry.snapshot.tools.length > 0 && (entry.snapshot.interface === "codex-toolbox-v1") === (harness === "codex")) entries.push(entry);
+    if (entry && (entry.snapshot.tools.length > 0 || harness === "codex") && (entry.snapshot.interface === "codex-toolbox-v1") === (harness === "codex")) entries.push(entry);
   }
   return entries.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 }

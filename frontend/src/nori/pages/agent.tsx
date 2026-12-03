@@ -30,7 +30,7 @@ import {
   aspireApi, RobotBusyError, TERMINAL,
   type TaskEvent, type TaskRecord, type TaskStatus,
 } from "@/nori/aspire/api";
-import { CONTINUE_S, DEPTH_MODELS, LLM_CALLS, SECONDS, loadGoal, saveGoal, SPEED, TABLE_Z, loadSettings, parseTableZ, saveSettings, taskFields, type AgentSettings } from "@/nori/aspire/settings";
+import { CONTINUE_S, DEPTH_MODELS, LLM_CALLS, SECONDS, iterationSettings, loadGoal, saveGoal, SPEED, TABLE_Z, loadSettings, parseTableZ, saveSettings, taskFields, type AgentSettings } from "@/nori/aspire/settings";
 import { TuneSlider } from "@/nori/remote/TuneSlider";
 import { useAgentTask } from "@/nori/aspire/AgentTaskContext";
 import { HarnessSettings } from "@/nori/aspire/HarnessSettings";
@@ -146,6 +146,19 @@ export function toRows(instruction: string, events: TaskEvent[]): Row[] {
       case "thought": rows.push({ kind: "thought", text: str(e.text, 2000) }); break;
       case "think": rows.push({ kind: "think", text: str(e.text, 4000) }); break;
       case "say": rows.push({ kind: "say", text: str(e.text) }); break;
+      case "codex_tool":
+        rows.push({ kind: "info", text: `Codex · ${str(e.name)} ${str(e.preview, 2000)}` });
+        break;
+      case "iteration_phase":
+        pending.length = 0;
+        rows.push({ kind: "info", text: e.phase === "attempt" ? `Attempt ${str(e.attempt)}` : `Attempt ${str(e.attempt)} · ${str(e.phase)}` });
+        break;
+      case "iteration_phase_end":
+        rows.push({ kind: "info", text: `${str(e.phase)} ${str(e.status)} · ${str(e.reason ?? e.summary ?? "", 600)}` });
+        break;
+      case "iteration_review":
+        rows.push({ kind: "info", text: `Evaluator · attempt ${str(e.attempt)} · ${str(e.label)} · revision ${str(e.revision)}. ${str(e.reason, 600)}` });
+        break;
       case "training_started":
         rows.push({ kind: "info", text: `Training attempt ${str(e.index)}` });
         break;
@@ -244,6 +257,10 @@ export function toRows(instruction: string, events: TaskEvent[]): Row[] {
         break;
       case "operator_lost": rows.push({ kind: "safety", text: str(e.reason) }); break;
       case "done": {
+        if (typeof e.attempts === "number") {
+          rows.push({ kind: "end", status: "done", text: str(e.summary, 500) });
+          break;
+        }
         // the judge's label when there is one; the agent's own claim beside it only when they disagree
         const v = e.verification as { confidence?: number; label?: string } | undefined;
         const claim = e.success_claim === true;
@@ -468,6 +485,18 @@ const Agent = () => {
     }
   };
 
+  async function downloadIterationFile(id: string, name: string) {
+    try {
+      const { content } = await api.iterationFile(id, name);
+      const url = URL.createObjectURL(new Blob([content], { type: name.endsWith(".md") ? "text/markdown" : "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) { setError(friendlyErrorMessage(e)); }
+  }
+
   const usage = record?.usage ?? {};
   const statusChip = status
     ? `${STATUS_LABEL[status]}${status === "running" && typeof usage.llm_calls === "number" ? ` · ${usage.llm_calls} turns` : ""}`
@@ -522,13 +551,13 @@ const Agent = () => {
                         onChange={(e) => tune({ tableZ: e.target.value })}
                         className={`w-24 rounded border bg-transparent px-1 py-0.5 ${badTable ? "border-red-500" : "border-nori-h14131a/20"}`} />
                     </label>
-                    <label className="flex items-center gap-1.5" title="In a training loop, each attempt and scene reset gets a fresh turn limit.">
-                      {settings.trainingLoop ? "model calls per attempt" : "model calls"}
+                    <label className="flex items-center gap-1.5" title="During harness iteration, each attempt and scene reset gets a fresh turn limit.">
+                      {settings.iterateHarness ? "model calls per attempt" : "model calls"}
                       <input type="number" min={LLM_CALLS.min} max={LLM_CALLS.max} value={settings.llmCalls}
                         onChange={(e) => tune({ llmCalls: Number(e.target.value) })} className="w-16 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
                     </label>
-                    <label className="flex items-center gap-1.5" title="In a training loop, each attempt and scene reset gets a fresh time limit.">
-                      {settings.trainingLoop ? "time per attempt (s)" : "time limit (s)"}
+                    <label className="flex items-center gap-1.5" title="During harness iteration, each attempt and scene reset gets a fresh time limit.">
+                      {settings.iterateHarness ? "time per attempt (s)" : "time limit (s)"}
                       <input type="number" min={SECONDS.min} max={SECONDS.max} step={60} value={settings.seconds}
                         onChange={(e) => tune({ seconds: Number(e.target.value) })} className="w-20 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
                     </label>
@@ -563,13 +592,25 @@ const Agent = () => {
                       <input type="checkbox" checked={settings.showThinking} onChange={(e) => tune({ showThinking: e.target.checked })} />
                       show thinking
                     </label>
-                    <label className="flex items-center gap-1.5" title="After each verdict, review the attempt, reset the scene, and try again with fresh turn and time limits. Stop at any time. Sessions last up to 3 hours.">
-                      <input type="checkbox" checked={settings.trainingLoop} onChange={(e) => tune({ trainingLoop: e.target.checked })} />
-                      training loop
+                    <label className="flex items-center gap-1.5" title="Run fresh Codex attempts on the hosted worker. The evaluator reviews each verdict and updates the toolbox. Sessions last up to 3 hours.">
+                      <input type="checkbox" checked={settings.iterateHarness} onChange={(e) => tune(e.target.checked ? iterationSettings(settings) : { iterateHarness: false })} />
+                      iterate harness
                     </label>
+                    {settings.iterateHarness && <>
+                      <label className="flex items-center gap-1.5">attempts
+                        <input type="number" min={1} step={1} value={settings.iterationAttempts || ""}
+                          onChange={(e) => tune({ iterationAttempts: Number(e.target.value) })}
+                          className="w-16 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
+                      </label>
+                      <label className="flex items-center gap-1.5">reset between attempts
+                        <input value={settings.resetTask} placeholder="Optional scene reset instruction"
+                          onChange={(e) => tune({ resetTask: e.target.value })}
+                          className="w-64 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
+                      </label>
+                    </>}
                     <label className="flex items-center gap-1.5" title="After done, keep the robot session and arms (and whatever they hold) this long, so the next instruction carries on in the same task. 0 ends at done.">
                       hold for next
-                      <input type="number" min={CONTINUE_S.min} max={CONTINUE_S.max} step={15} disabled={settings.trainingLoop} value={settings.continueS}
+                      <input type="number" min={CONTINUE_S.min} max={CONTINUE_S.max} step={15} disabled={settings.iterateHarness} value={settings.continueS}
                         onChange={(e) => tune({ continueS: Math.max(CONTINUE_S.min, Math.min(CONTINUE_S.max, Number(e.target.value) || 0)) })}
                         className="w-14 rounded border border-nori-h14131a/12 bg-nori-hfffdf7 px-1 py-0.5" aria-label="Seconds to hold for the next instruction" /> s
                     </label>
@@ -578,11 +619,11 @@ const Agent = () => {
                       use facts
                     </label>
                     <label className="flex items-center gap-1.5" title="Include saved advice from earlier runs on this robot in the agent's prompt.">
-                      <input type="checkbox" checked={settings.useLearnedEntries} onChange={(e) => tune({ useLearnedEntries: e.target.checked })} />
+                      <input type="checkbox" disabled={settings.iterateHarness} checked={!settings.iterateHarness && settings.useLearnedEntries} onChange={(e) => tune({ useLearnedEntries: e.target.checked })} />
                       use learned entries
                     </label>
                     <label className="flex items-center gap-1.5" title="Save what the agent learns from this run to the robot's memory.">
-                      <input type="checkbox" checked={settings.learn} onChange={(e) => tune({ learn: e.target.checked })} />
+                      <input type="checkbox" disabled={settings.iterateHarness} checked={!settings.iterateHarness && settings.learn} onChange={(e) => tune({ learn: e.target.checked })} />
                       learn from this run
                     </label>
                   </div>
@@ -630,6 +671,14 @@ const Agent = () => {
               </div>
             </div>
 
+            {record?.iteration_files && (
+              <div className="flex flex-wrap items-center gap-3 rounded-md border p-3 text-xs">
+                <strong>Iteration files</strong>
+                {record.iteration_files.map((name) => (
+                  <button key={name} className="underline" onClick={() => void downloadIterationFile(record.task_id, name)}>{name}</button>
+                ))}
+              </div>
+            )}
             {(error || harnessError) && (
               <div className="rounded-md border border-nori-hb4442e/40 bg-nori-hfbecea p-3 text-[11px] text-nori-h8a2f20 shadow-sm">{error || harnessError}</div>
             )}
