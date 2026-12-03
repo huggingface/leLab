@@ -218,6 +218,17 @@ describe("the saved map", () => {
     expect(statuses).toEqual([]);          // not a navigation event for listeners
   });
 
+  it("is refused by a robot that has no map", async () => {
+    const sim = new MockDaemonSim({ hasMap: false });
+    const { teleop, raw } = session();
+    raw.dcSend = (frame) => {
+      for (const reply of sim.handleFrame(frame, 0)) raw.handleTelemetry(JSON.stringify(reply));
+      return true;
+    };
+    await expect(teleop.getNavigationMap()).resolves
+      .toEqual({ ok: false, error: "could not read active map" });
+  });
+
   it("rejects up front on a robot without the capability", async () => {
     const { teleop } = session(["named_navigation"]);
     await expect(teleop.getNavigationMap()).rejects.toThrow(/navigation_map/);
@@ -348,18 +359,22 @@ describe("waypoints by pose", () => {
     const { teleop } = session();
     const placed = await teleop.rememberWaypointAt("Sofa", { x: 0, y: 0, yaw: 1.5 }, SHA);
     expect(placed).toMatchObject({ ok: true, replaced: false,
-      waypoint: { name: "Sofa", x: 0, y: 0, yaw: 1.5, source: "placed", verified: false } });
+      waypoint: { name: "Sofa", pose: { x: 0, y: 0, yaw: 1.5 }, source: "placed",
+        verified: false } });
     expect(placed.error).toBeUndefined();
+    expect(placed.adjusted).toBeUndefined();
 
     const listed = await teleop.listWaypoints();
     expect(listed.waypoints).toEqual([placed.waypoint]);
 
     const moved = await teleop.moveWaypoint("sofa", { x: 0.5, y: 0.2, yaw: 0 }, SHA,
       { expectedSavedAtUnix: placed.waypoint!.savedAtUnix });
-    expect(moved).toMatchObject({ ok: true, waypoint: { name: "Sofa", x: 0.5, y: 0.2 } });
+    expect(moved).toMatchObject({ ok: true,
+      waypoint: { name: "Sofa", pose: { x: 0.5, y: 0.2 } } });
 
     const renamed = await teleop.renameWaypoint("Sofa", "Couch", SHA);
-    expect(renamed).toMatchObject({ ok: true, waypoint: { name: "Couch", x: 0.5 } });
+    expect(renamed).toMatchObject({ ok: true, name: "Couch",
+      waypoint: { name: "Couch", pose: { x: 0.5 } } });
     expect((await teleop.listWaypoints()).waypoints?.map((w) => w.name)).toEqual(["Couch"]);
   });
 
@@ -368,13 +383,17 @@ describe("waypoints by pose", () => {
     // 0.10 m inside the left wall's clearance: moved out, ok stays true.
     const near = await teleop.rememberWaypointAt(
       "By the wall", { x: SIM_MAP_ORIGIN.x + 0.2, y: 0, yaw: 0 }, SHA);
+    // Accepted, moved, and said so in fields: `error` is for failures only.
     expect(near.ok).toBe(true);
-    expect(near.error).toMatch(/^adjusted: moved 0\.\d\d m/);
-    expect(near.waypoint!.x!).toBeGreaterThan(SIM_MAP_ORIGIN.x + 0.3);
+    expect(near.adjusted).toBe(true);
+    expect(near.note).toMatch(/^moved 0\.\d\d m to keep clear of obstacles$/);
+    expect(near.error).toBeUndefined();
+    expect(near.waypoint!.pose!.x).toBeGreaterThan(SIM_MAP_ORIGIN.x + 0.3);
     // The middle of the cabinet: no clear cell within reach.
     const inside = await teleop.rememberWaypointAt("Cabinet", { x: 1.05, y: 1.0, yaw: 0 }, SHA);
     expect(inside).toMatchObject({ ok: false });
     expect(inside.error).toMatch(/too close to an obstacle/);
+    expect(inside.adjusted).toBeUndefined();
     const off = await teleop.rememberWaypointAt("Outside", { x: 9, y: 9, yaw: 0 }, SHA);
     expect(off.error).toMatch(/outside the map/);
     expect((await teleop.listWaypoints()).waypoints?.map((w) => w.name)).toEqual(["By the wall"]);
@@ -394,6 +413,8 @@ describe("waypoints by pose", () => {
     await teleop.rememberWaypointAt("Desk", { x: 0.5, y: 0.5, yaw: 0 }, SHA);
     expect((await teleop.renameWaypoint("Sofa", "DESK", SHA)).error).toMatch(/already exists/);
     expect((await teleop.renameWaypoint("Nope", "X", SHA)).error).toMatch(/no place named/);
+    expect(staleDelete.error).toBe(
+      "waypoint changed after deletion was prepared; prepare it again");
   });
 
   it("refuses a non-finite pose before sending anything", async () => {
@@ -423,18 +444,60 @@ describe("a trip to a point", () => {
       x: 1.5, y: 0, map_sha256: SHA });
     expect(sent[0]).not.toHaveProperty("yaw");
     expect(String(sent[0].goal_id)).toMatch(/^[0-9a-f-]{36}$/);
-    expect(started).toMatchObject({ ok: true, state: "navigating", active: true,
+    // Acknowledged, not yet moving: the robot says "starting" (or "preparing").
+    expect(started).toMatchObject({ ok: true, state: "starting", active: true,
       goalId: sent[0].goal_id });
     expect(started.name).toBeUndefined();
-    // No heading asked for: facing the way it travels (straight along +x here).
     expect(started.goalPose).toMatchObject({ x: 1.5, y: 0 });
-    expect(started.goalPose!.yaw).toBeCloseTo(0);
+  });
+
+  it("without a heading, the goal's yaw is a placeholder until the trip is under way", async () => {
+    const { teleop, statuses, run } = session();
+    await teleop.rememberWaypoint("Start");              // the robot is at (0, 0)
+    const started = await teleop.navigateToPose({ x: 0, y: 1.0 }, SHA);
+    expect(started.goalPose!.yaw).toBe(0);
+    run(200);
+    const moving = statuses[statuses.length - 1];
+    expect(moving.state).toBe("navigating");
+    expect(moving.goalPose!.yaw).toBeCloseTo(Math.PI / 2);   // facing the way it travels
+  });
+
+  it("can spend a long time getting ready before it moves", async () => {
+    const statuses: NavigationStatus[] = [];
+    const sim = new MockDaemonSim({ navigationPrepareS: 90 });
+    const teleop = new RemoteTeleop({
+      arm: "right", onNavigationStatus: (s: NavigationStatus) => statuses.push(s),
+      signaling: { sendBye: () => {}, close: async () => {} },
+      onTelemetry: () => {}, onControlActive: () => {}, onConnState: () => {},
+    } as never);
+    const raw = teleop as unknown as Raw;
+    raw.ackInfo = parseAck({ type: "ack", accepted: true, protocol_version: 1, capabilities: ALL });
+    let clock = 0;
+    const receive = (frames: Frame[]) => frames.forEach((f) => raw.handleTelemetry(JSON.stringify(f)));
+    raw.dcSend = (frame) => { receive(sim.handleFrame(frame, clock)); return true; };
+    const started = await teleop.navigateToPose({ x: 1.5, y: 0 }, SHA);
+    expect(started).toMatchObject({ ok: true, state: "preparing", active: true });
+    for (; clock <= 60_000; clock += 1000) {
+      sim.handleFrame({ type: "control", seq: clock, jog: {} }, clock);
+      receive(sim.tick(clock));
+    }
+    expect(statuses[statuses.length - 1]).toMatchObject({ state: "preparing", active: true });
+    // A new point while it is still getting ready swaps the goal and keeps the wait.
+    const redirected = await teleop.navigateToPose({ x: 0.5, y: 0.5 }, SHA);
+    expect(redirected).toMatchObject({ ok: true, state: "preparing" });
+    for (; clock <= 95_000; clock += 500) {
+      sim.handleFrame({ type: "control", seq: clock, jog: {} }, clock);
+      receive(sim.tick(clock));
+    }
+    expect(statuses[statuses.length - 1]).toMatchObject({
+      state: "succeeded", goalId: redirected.goalId });
   });
 
   it("arrives, and the robot's pose follows it on the map", async () => {
     const { teleop, poses, run } = session();
+    // The reply that turns the stream on cannot have seen a pose yet.
     expect((await teleop.configureSensorStreams({ poseHz: 5 }))).toMatchObject(
-      { ok: true, poseHz: 5, poseAvailable: true });
+      { ok: true, poseHz: 5, poseAvailable: false });
     const started = await teleop.navigateToPose({ x: 1.5, y: 0, yaw: 1.0 }, SHA);
     const arrived = teleop.awaitNavigation(started.goalId!);
     run(2000);
@@ -454,7 +517,7 @@ describe("a trip to a point", () => {
     const firstDone = teleop.awaitNavigation(first.goalId!);
     run(500);
     const second = await teleop.navigateToPose({ x: 0.2, y: 1.0 }, SHA);
-    expect(second).toMatchObject({ ok: true, state: "navigating" });
+    expect(second).toMatchObject({ ok: true, state: "starting" });
     expect(second.goalId).not.toBe(first.goalId);
     await expect(firstDone).resolves.toMatchObject({
       state: "canceled", active: false, error: "replaced by a new goal" });
@@ -466,24 +529,71 @@ describe("a trip to a point", () => {
   it("a goal replaced before anyone waited on it still answers", async () => {
     const { teleop, run } = session();
     const first = await teleop.navigateToPose({ x: 1.5, y: 0 }, SHA);
+    run(200);                                            // the first trip is under way
     const second = await teleop.navigateToPose({ x: 0.2, y: 1.0 }, SHA);
     // Asked only now, after the new trip's reply overwrote the one-slot cache.
     await expect(teleop.awaitNavigation(first.goalId!, { timeoutMs: 50 })).resolves
       .toMatchObject({ state: "canceled", error: "replaced by a new goal" });
-    run(2500);
+    run(3000);
     await expect(teleop.awaitNavigation(second.goalId!)).resolves
       .toMatchObject({ state: "succeeded" });
     await expect(teleop.awaitNavigation(first.goalId!)).resolves
       .toMatchObject({ state: "canceled" });
   });
 
-  it("refuses a point it cannot place, without moving", async () => {
-    const { teleop } = session();
+  it("refuses a point it cannot place, without moving, and records the trip as failed", async () => {
+    const { teleop, sent } = session();
     const refused = await teleop.navigateToPose({ x: 1.05, y: 1.0 }, SHA);
-    expect(refused).toMatchObject({ ok: false, active: false });
+    // From idle the robot records the trip as failed under its goal id: never active.
+    expect(refused).toMatchObject({ ok: false, active: false, state: "failed",
+      goalId: sent[0].goal_id });
     expect(refused.error).toMatch(/too close to an obstacle/);
+    await expect(teleop.awaitNavigation(refused.goalId!)).resolves
+      .toMatchObject({ state: "failed" });
     const stale = await teleop.navigateToPose({ x: 0, y: 0 }, "b".repeat(64));
+    expect(stale).toMatchObject({ ok: false, state: "failed" });
     expect(stale.error).toMatch(/map has changed/);
+    const unknown = await teleop.navigateToWaypoint("Nowhere");
+    expect(unknown).toMatchObject({ ok: false, state: "failed" });
+    expect(unknown.error).toBe("no place named 'Nowhere' exists on the active map");
+  });
+
+  it("a redirect sent before the trip is under way is refused: try again", async () => {
+    const { teleop, run } = session();
+    const first = await teleop.navigateToPose({ x: 1.5, y: 0 }, SHA);
+    // No tick yet: the first goal is still on its way to Nav2.
+    const tooSoon = await teleop.navigateToPose({ x: 0.2, y: 1.0 }, SHA);
+    expect(tooSoon.ok).toBe(false);
+    expect(tooSoon.error).toMatch(/just starting; try again/);
+    // The reply describes the EARLIER trip, which carries on.
+    expect(tooSoon).toMatchObject({ active: true, goalId: first.goalId });
+    run(200);
+    expect((await teleop.navigateToPose({ x: 0.2, y: 1.0 }, SHA)).ok).toBe(true);
+  });
+
+  it("a bad redirect leaves the running trip alone", async () => {
+    const { teleop, run } = session();
+    const first = await teleop.navigateToPose({ x: 1.5, y: 0 }, SHA);
+    run(200);
+    const refused = await teleop.navigateToPose({ x: 1.05, y: 1.0 }, SHA);
+    expect(refused).toMatchObject({ ok: false, active: true, state: "navigating",
+      goalId: first.goalId });
+    run(2500);
+    await expect(teleop.awaitNavigation(first.goalId!)).resolves
+      .toMatchObject({ state: "succeeded" });
+  });
+
+  it("is refused while E-stopped, and an E-stop mid-trip cancels it", async () => {
+    const { teleop, sim, run, link } = session();
+    const started = await teleop.navigateToPose({ x: 1.5, y: 0 }, SHA);
+    run(200);
+    sim.handleFrame({ type: "command", name: "estop" }, link.clock);
+    run(link.clock + 200);
+    await expect(teleop.awaitNavigation(started.goalId!)).resolves.toMatchObject({
+      state: "canceled", error: "software E-stop activated" });
+    const refused = await teleop.navigateToPose({ x: 0.5, y: 0 }, SHA);
+    expect(refused).toMatchObject({ ok: false, state: "unavailable",
+      error: "software E-stop is active" });
   });
 
   it("reaching a placed waypoint verifies it", async () => {
@@ -507,6 +617,18 @@ describe("the map-pose stream", () => {
     // LiDAR-only configuration on an older robot is untouched.
     await expect(old.teleop.configureSensorStreams({ lidarHz: 1 }))
       .resolves.toMatchObject({ ok: true });
+  });
+
+  it("goes quiet while the robot is not localized, and says so in status", async () => {
+    const { teleop, sim, poses, run, link } = session();
+    await teleop.configureSensorStreams({ poseHz: 5 });
+    run(500);
+    expect((await teleop.getSensorStreamStatus()).poseAvailable).toBe(true);
+    const count = poses.length;
+    sim.localized = false;                               // navigation stopped
+    run(link.clock + 1000);
+    expect(poses.length).toBe(count);
+    expect((await teleop.getSensorStreamStatus()).poseAvailable).toBe(false);
   });
 
   it("is off until asked for, and stops when set to zero", async () => {

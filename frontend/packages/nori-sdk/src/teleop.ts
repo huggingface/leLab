@@ -564,9 +564,7 @@ export interface WaypointSummary {
    * Pose on the saved map (metres, radians; see navigation-map.ts). Present on robots
    * that advertise `navigation_map`.
    */
-  x?: number;
-  y?: number;
-  yaw?: number;
+  pose?: MapPoint;
   /**
    * How the pose was captured: "driven" (the robot stood there), "exploration"
    * (labelled while mapping) or "placed" (set on the map by a client).
@@ -618,10 +616,17 @@ export interface NavigationStatus {
   /**
    * The waypoint as the robot stored it, on the reply to rememberWaypointAt(),
    * moveWaypoint() and renameWaypoint(). Its pose can differ slightly from the one
-   * requested when the robot moved it clear of an obstacle; `error` then starts
-   * with "adjusted: " while `ok` stays true.
+   * requested when the robot moved it clear of an obstacle: see `adjusted`.
    */
   waypoint?: WaypointSummary;
+  /**
+   * True when the robot ACCEPTED a pose (`ok` is true) but moved it a short distance to
+   * keep clear of obstacles. `note` says how far ("moved 0.08 m to keep clear of
+   * obstacles"), and `waypoint` or `goalPose` carries the pose it used. `error` is not
+   * set: on these replies it means a failure and nothing else.
+   */
+  adjusted?: boolean;
+  note?: string;
   /**
    * Where the current or last trip is headed on the saved map, after the robot
    * placed it. For a trip to a point `name` is absent.
@@ -719,6 +724,8 @@ const TERMINAL_NAVIGATION_STATES = new Set<NavigationState>([
 // A start can wait on the robot stopping the trip it replaces, the Nav2 action server and
 // the goal itself (up to 2 s each) before it is acknowledged.
 const START_TIMEOUT_MS = 10_000;
+// How the robot marks a pose it accepted but moved (nori_navigation ADJUSTED_SAVE_PREFIX).
+const ADJUSTED_PREFIX = "adjusted: ";
 const AWAIT_NAVIGATION_MS = 300_000;
 // How many finished goals awaitNavigation() can still answer for after the fact.
 const FINISHED_GOALS = 32;
@@ -1569,8 +1576,8 @@ export class RemoteTeleop {
   // Capability `navigation_map` (the map, waypoint poses and edits) and
   // `navigation_goal_pose` (navigateToPose). Poses are metres and radians in the saved
   // map's frame. The robot validates every pose against its map: it keeps it, moves it a
-  // short distance to keep clear of obstacles (the reply carries the pose it used and
-  // an `error` starting "adjusted: " with ok still true), or refuses it. `mapSha256` is
+  // short distance to keep clear of obstacles (ok stays true, `adjusted` is set and the
+  // reply carries the pose it used), or refuses it. `mapSha256` is
   // the fingerprint of the map the pose was placed on; the robot refuses it once that is
   // no longer its active map, so fetch the map again and re-place.
 
@@ -3167,7 +3174,17 @@ export class RemoteTeleop {
     if (typeof m.number_of_recoveries === "number")
       status.numberOfRecoveries = m.number_of_recoveries;
     if (typeof m.error_code === "number") status.errorCode = m.error_code;
-    if (typeof m.error === "string" && m.error) status.error = m.error;
+    if (typeof m.error === "string" && m.error) {
+      // On an accepted request the robot uses the error text for one thing only: to say
+      // it moved a pose clear of an obstacle. Lift that out, so `error` always means a
+      // failure and an app never has to match on its wording.
+      if (status.ok && m.error.startsWith(ADJUSTED_PREFIX)) {
+        status.adjusted = true;
+        status.note = m.error.slice(ADJUSTED_PREFIX.length);
+      } else {
+        status.error = m.error;
+      }
+    }
     if (typeof m.replaced === "boolean") status.replaced = m.replaced;
     if (typeof m.deleted === "boolean") status.deleted = m.deleted;
     if (Array.isArray(m.waypoints)) {
@@ -3237,7 +3254,7 @@ export class RemoteTeleop {
     if (typeof w.name !== "string" || typeof w.saved_at_unix !== "number") return null;
     const waypoint: WaypointSummary = { name: w.name, savedAtUnix: w.saved_at_unix };
     if (typeof w.x === "number" && typeof w.y === "number" && typeof w.yaw === "number") {
-      waypoint.x = w.x; waypoint.y = w.y; waypoint.yaw = w.yaw;
+      waypoint.pose = { x: w.x, y: w.y, yaw: w.yaw };
     }
     if (typeof w.source === "string" && w.source) waypoint.source = w.source;
     if (typeof w.verified === "boolean") waypoint.verified = w.verified;

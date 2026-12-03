@@ -198,13 +198,14 @@ edges, which flooring a pixel does not. The image has three values: `MAP_OCCUPIE
 flight share it, and the cached map is dropped when a status reports a different active
 map.
 
-- **Places:** `listWaypoints()` now returns `x`, `y`, `yaw`, `source` and `verified` for
-  each. `rememberWaypointAt(name, pose, mapSha256)`, `moveWaypoint(...)` and
+- **Places:** `listWaypoints()` now returns `pose` (`{x, y, yaw}`), `source` and
+  `verified` for each. `rememberWaypointAt(name, pose, mapSha256)`, `moveWaypoint(...)` and
   `renameWaypoint(...)` edit them; `moveWaypoint`, `renameWaypoint` and `deleteWaypoint`
   take `expectedSavedAtUnix` so an edit from a stale view is refused.
 - **The robot checks every pose against its map.** It keeps it, moves it up to 0.30 m to
   stay clear of obstacles, or refuses it. A moved pose still resolves `ok: true`; the reply
-  carries the pose it used (`waypoint` or `goalPose`) and an `error` starting `adjusted: `.
+  carries the pose it used (`waypoint` or `goalPose`), with `adjusted: true` and a `note`
+  saying how far. `error` is not set on such a reply: it means a failure and nothing else.
 - **`mapSha256` is the map the pose was placed on.** If the robot has since switched maps
   it refuses; fetch the map again. Every `NavigationStatus` carries the active fingerprint.
 - **`navigateToPose()` is a trip like any other.** Without `yaw` the robot ends facing the
@@ -223,6 +224,22 @@ map.
   (up to 5 Hz). Frames arrive only while the robot is localized on its saved map, so
   silence means "not localized now": compare a pose's `receivedAtMs` with `Date.now()`
   and grey it out after a few seconds. Check `mapSha256` before drawing a pose on a map.
+
+### Building against the mock
+
+`MockDaemonSim` (`@nori/sdk/mock`) has a saved map (a 4 m x 3 m room with walls, a
+cabinet and an unseen corner) and behaves as the robot does, including the parts that are
+easy to get wrong in an app:
+
+- A start is acknowledged as `starting`, not `navigating`. Pass `navigationPrepareS` to
+  rehearse the one to three minutes a robot can spend in `preparing`.
+- A redirect sent before the earlier trip is under way is refused ("the previous trip is
+  just starting; try again in a moment").
+- A start the robot cannot carry out is recorded as `failed` under its goal id; with a trip
+  running, that trip is left alone and the reply describes it.
+- `poseAvailable` is false in the reply that turns the pose stream on. Set
+  `sim.localized = false` to rehearse a robot that is not localized (no poses arrive).
+- `hasMap: false` makes `getNavigationMap()` resolve `ok: false`.
 
 ## LiDAR and IMU
 
