@@ -14,3 +14,5 @@ export { MockDaemonSim } from "./mock/sim";
 export type { MockSimOptions } from "./mock/sim";
 export { createLoopbackSignaling } from "./mock/loopback-signaling";
 export type { MockRobotSignalingPort, LoopbackSignalingOptions } from "./mock/loopback-signaling";
+// The mock robot's saved map (the room MockDaemonSim checks placements against).
+export * from "./mock/sim-map";

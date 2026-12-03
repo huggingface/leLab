@@ -19,6 +19,7 @@ import {
   RemoteTeleop,
   type ArmSide, type CallState, type ConnectStatus, type ControlMode, type DaemonStatus,
   type RobotAlert,
+  type MapPose, type NavigationStatus,
   type RecordState, type TelemetryView,
 } from "@nori/sdk";
 import { EMPTY_ALERTS, applyAlert, type AlertMap } from "@/nori/remote/alertState";
@@ -95,6 +96,11 @@ export interface TeleopSessionValue {
   // Distinguishes "robot online but daemon down/restarting/refusing" from a healthy session —
   // connState alone cannot (the media bridge stays connected while the daemon is dead).
   daemonStatus: DaemonStatus | null;
+  // The robot's navigation: the latest trip status (replies and progress, including trips
+  // someone else started, e.g. by voice) and, while a page has asked for the pose stream,
+  // where the robot is on its saved map. Both per-session; see pages/map.tsx.
+  navigation: NavigationStatus | null;
+  mapPose: MapPose | null;
   // Active robot operator alerts (`alert` frames, spec daemon/alert.json), keyed on code:
   // a Servo halt (self-collision / joint bound / singularity), thermal band, jog limit.
   // Per-session like daemonStatus. See remote/alertState.ts.
@@ -181,6 +187,8 @@ export const TeleopSessionProvider: React.FC<{ children: ReactNode }> = ({ child
   const [stale, setStale] = useState(false);
   const [call, setCall] = useState<CallState>(EMPTY_CALL);
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
+  const [navigation, setNavigation] = useState<NavigationStatus | null>(null);
+  const [mapPose, setMapPose] = useState<MapPose | null>(null);
   const [alerts, setAlerts] = useState<AlertMap>(EMPTY_ALERTS);
   const [recordState, setRecordState] = useState<RecordState | null>(null);
   const [connectStatus, setConnectStatus] = useState<ConnectStatus>({ phase: "idle" });
@@ -302,6 +310,8 @@ export const TeleopSessionProvider: React.FC<{ children: ReactNode }> = ({ child
     setConnecting(true);
     setLogLines([]);
     setDaemonStatus(null);
+    setNavigation(null);
+    setMapPose(null);
     setAlerts(EMPTY_ALERTS);
     setRecordState(null);
     setHeldNote(null);
@@ -396,6 +406,10 @@ export const TeleopSessionProvider: React.FC<{ children: ReactNode }> = ({ child
       // Daemon health transitions (the SDK already appends them to the log; this drives the
       // banner/chip so "daemon down/restarting" never reads as random dead control).
       onDaemonStatus: setDaemonStatus,
+      // Navigation status and the robot's pose on its map, for the Map page. The pose only
+      // flows while a page has turned the stream on (configureSensorStreams({poseHz})).
+      onNavigationStatus: setNavigation,
+      onMapPose: setMapPose,
       // Robot operator alerts: Servo halts (self-collision / joint bound / singularity),
       // thermal band, Cartesian jog limit. State keyed on code; rendered by AlertBanner.
       // Never wired before 2026-11-23: a self-collision was a frozen arm with no reason.
@@ -460,6 +474,8 @@ export const TeleopSessionProvider: React.FC<{ children: ReactNode }> = ({ child
     setTel(EMPTY_TEL);
     setCall(EMPTY_CALL);
     setDaemonStatus(null);  // health is per-session; don't show a stale banner next connect
+    setNavigation(null);    // same: a trip and a map position belong to the session
+    setMapPose(null);
     setAlerts(EMPTY_ALERTS);  // same: a halt belongs to the session that drove into it
     setRecordState(null);   // same: recorder state is a per-session probe
     setConnectStatus({ phase: "idle" });
@@ -525,8 +541,11 @@ export const TeleopSessionProvider: React.FC<{ children: ReactNode }> = ({ child
   // "Mid-activity" = anything that means the operator is legitimately hands-off rather than gone:
   // a page-registered run (script/agent), live control frames, or an open recording session
   // (disconnecting under one would auto-close it on the robot — see remote.tsx's confirm dialog).
+  // A trip in progress counts too: the robot is driving itself and the operator is watching,
+  // and the robot cancels this session's trip when the session goes away.
   const sessionBusy =
-    busyCount > 0 || controlActive || !!recordState?.sessionOpen || !!recordState?.recording;
+    busyCount > 0 || controlActive || !!recordState?.sessionOpen || !!recordState?.recording ||
+    !!navigation?.active;
 
   const idle = useIdleDisconnect({
     armed: running,
@@ -536,6 +555,7 @@ export const TeleopSessionProvider: React.FC<{ children: ReactNode }> = ({ child
 
   const value = useMemo<TeleopSessionValue>(() => ({
     teleop, running, connecting, connState, tel, stale, controlActive, mode, call, daemonStatus,
+    navigation, mapPose,
     alerts, recordState, connectStatus,
     logLines, appendLog, settings, setSetting, connect, disconnect, toggleControlMode,
     setCurrentsListener, setTelemetryListener, setControlSentListener, scriptSource, setScriptSource,
@@ -545,6 +565,7 @@ export const TeleopSessionProvider: React.FC<{ children: ReactNode }> = ({ child
     idleSecondsLeft: idle.secondsLeft,
   }), [
     teleop, running, connecting, connState, tel, stale, controlActive, mode, call, daemonStatus,
+    navigation, mapPose,
     alerts, recordState, connectStatus,
     logLines, appendLog, settings, setSetting, connect, disconnect, toggleControlMode,
     setCurrentsListener, setTelemetryListener, setControlSentListener, scriptSource, setScriptSource,

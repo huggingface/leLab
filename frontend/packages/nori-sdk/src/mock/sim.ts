@@ -14,6 +14,10 @@
 // The browser shell around it is mock/robot.ts.
 
 import type { RobotDescriptor, WatchdogProfile } from "../teleop";
+import {
+  SIM_MAP_HEIGHT, SIM_MAP_ORIGIN, SIM_MAP_PNG_BASE64, SIM_MAP_PNG_BYTES,
+  SIM_MAP_RESOLUTION, SIM_MAP_WIDTH, simMapCell,
+} from "./sim-map";
 
 export interface MockSimOptions {
   /** Optional fixture identity/epoch; time still comes from handleFrame(nowMs). */
@@ -35,6 +39,14 @@ export interface MockSimOptions {
   // rehearse the capability gate: new MockDaemonSim({ capabilities: ["task_jog","record"] })
   // makes the SDK's sendPose gate throw pre-flight, exactly as a capability-less robot would.
   capabilities?: string[];
+  /**
+   * Seconds a trip spends in `preparing` before it moves, as a robot whose navigation was
+   * not running does (one to three minutes on hardware). Default 0: the trip goes from
+   * `starting` to `navigating` on the next tick.
+   */
+  navigationPrepareS?: number;
+  /** False: the robot has no readable saved map, and get_map is refused. Default true. */
+  hasMap?: boolean;
 }
 
 // The SO101-shaped default: 2 arms x 6 joints, diff base, two lifts, four cameras — mirrors
@@ -116,8 +128,11 @@ export class MockDaemonSim {
     this.rng = (opts?.seed ?? 42) >>> 0 || 42;
     this.jogRate = opts?.jogUnitsPerS ?? 60;
     this.actionRate = opts?.actionUnitsPerS ?? 120;
+    this.navPrepareMs = Math.max(0, (opts?.navigationPrepareS ?? 0) * 1000);
+    this.navHasMap = opts?.hasMap ?? true;
     this.capabilities = opts?.capabilities ?? [
       "task_jog", "pose_targets", "record", "named_navigation", "sensor_streams",
+      "navigation_map", "navigation_goal_pose",
     ];
 
     const joints = this.descriptor.joints ?? [];
@@ -201,16 +216,143 @@ export class MockDaemonSim {
     }
   }
 
-  private navWaypoints = new Map<string, { name: string; savedAt: number }>();
-  private navActive: { goalId: string; name: string; startedMs: number } | null = null;
+  private navWaypoints = new Map<string, {
+    name: string; savedAt: number; x: number; y: number; yaw: number;
+    source: string; verified: boolean;
+  }>();
+  // A trip's phases, as on the robot: `preparing` (getting ready; replaceable), `starting`
+  // (the goal is on its way to Nav2; NOT replaceable, "try again in a moment"), then
+  // `navigating` (replaceable).
+  private navActive: {
+    goalId: string; name: string; startedMs: number;
+    phase: "preparing" | "starting" | "navigating";
+    readyAtMs: number; faceTravel: boolean;
+    from: { x: number; y: number; yaw: number };
+    goal: { x: number; y: number; yaw: number };
+  } | null = null;
+  // How the last trip ended; what `status` reports while idle, as the robot does.
+  private navLast: { state: string; goalId: string; name: string; error?: string } | null = null;
+  private readonly navPrepareMs: number;
+  private readonly navHasMap: boolean;
+  /**
+   * False: the robot is not localized on its saved map (navigation is not running, or it
+   * is mapping), so no map_pose frames are sent. Set it to rehearse a stale pose.
+   */
+  localized = true;
+  private sensorPoseSent = false;
+  private navGoalPose: { x: number; y: number; yaw: number } | null = null;
+  // Where the simulated robot stands on its saved map (sim-map.ts).
+  private navPose = { x: 0, y: 0, yaw: 0 };
   private navCache = new Map<string, Frame>();
+  private navMapsSent = new Set<string>();
   private readonly navMapSha = "a".repeat(64);
   private sensorLidarHz = 0;
   private sensorImuHz = 0;
   private sensorLidarMaxPoints = 360;
+  private sensorPoseHz = 0;
   private sensorLastLidarMs: number | null = null;
   private sensorLastImuMs: number | null = null;
+  private sensorLastPoseMs: number | null = null;
   private sensorCache = new Map<string, Frame>();
+
+  // The gateway sends the map 640 base64 characters a frame. The sim's room is tiny, so
+  // it uses a smaller slice to make a client rebuild it from several chunks, as a real
+  // map always is.
+  private static readonly MAP_CHUNK = 64;
+  private static readonly PLACE_CLEARANCE_M = 0.3;
+  private static readonly PLACE_SNAP_M = 0.3;
+
+  private static mapCellAt(x: number, y: number): { column: number; row: number } {
+    return {
+      column: Math.floor((x - SIM_MAP_ORIGIN.x) / SIM_MAP_RESOLUTION),
+      row: SIM_MAP_HEIGHT - 1 - Math.floor((y - SIM_MAP_ORIGIN.y) / SIM_MAP_RESOLUTION),
+    };
+  }
+
+  // Metres from a cell's centre to the nearest occupied cell's edge (as the robot's
+  // place_label measures it), capped at the clearance asked for.
+  private static mapClearance(column: number, row: number): number {
+    const reach = Math.ceil(MockDaemonSim.PLACE_CLEARANCE_M / SIM_MAP_RESOLUTION) + 1;
+    let nearest = Infinity;
+    for (let dr = -reach; dr <= reach; dr += 1) {
+      for (let dc = -reach; dc <= reach; dc += 1) {
+        if (simMapCell(column + dc, row + dr) !== 0) continue;
+        nearest = Math.min(nearest, Math.max(0, Math.hypot(dc, dr) - 0.5) * SIM_MAP_RESOLUTION);
+      }
+    }
+    return nearest;
+  }
+
+  // The robot's placement rule: keep a pose on a free cell with 0.30 m clearance, else
+  // move it to the nearest such cell within 0.30 m, else refuse.
+  private placePose(x: number, y: number):
+    { x: number; y: number; note?: string } | { error: string } {
+    const home = MockDaemonSim.mapCellAt(x, y);
+    if (home.column < 0 || home.row < 0 ||
+        home.column >= SIM_MAP_WIDTH || home.row >= SIM_MAP_HEIGHT) {
+      return { error: "that point is outside the map" };
+    }
+    const fits = (column: number, row: number) =>
+      simMapCell(column, row) === 255 &&
+      MockDaemonSim.mapClearance(column, row) >= MockDaemonSim.PLACE_CLEARANCE_M;
+    if (fits(home.column, home.row)) return { x, y };
+    const cells = Math.ceil(MockDaemonSim.PLACE_SNAP_M / SIM_MAP_RESOLUTION);
+    let best: { x: number; y: number; moved: number } | null = null;
+    for (let dr = -cells; dr <= cells; dr += 1) {
+      for (let dc = -cells; dc <= cells; dc += 1) {
+        const column = home.column + dc, row = home.row + dr;
+        if (!fits(column, row)) continue;
+        const cx = SIM_MAP_ORIGIN.x + (column + 0.5) * SIM_MAP_RESOLUTION;
+        const cy = SIM_MAP_ORIGIN.y + (SIM_MAP_HEIGHT - 1 - row + 0.5) * SIM_MAP_RESOLUTION;
+        const moved = Math.hypot(cx - x, cy - y);
+        if (moved <= MockDaemonSim.PLACE_SNAP_M && (!best || moved < best.moved)) {
+          best = { x: cx, y: cy, moved };
+        }
+      }
+    }
+    if (!best) {
+      return { error: "that point is too close to an obstacle or outside the mapped " +
+        "area; pick a spot in open space" };
+    }
+    return { x: best.x, y: best.y,
+      note: `adjusted: moved ${best.moved.toFixed(2)} m to keep clear of obstacles` };
+  }
+
+  private waypointFrame(waypoint: {
+    name: string; savedAt: number; x: number; y: number; yaw: number;
+    source: string; verified: boolean;
+  }): Frame {
+    return {
+      name: waypoint.name, saved_at_unix: waypoint.savedAt,
+      x: waypoint.x, y: waypoint.y, yaw: waypoint.yaw,
+      source: waypoint.source, verified: waypoint.verified,
+    };
+  }
+
+  private mapFrames(requestId: string): Frame[] {
+    const frames: Frame[] = [];
+    const total = Math.ceil(SIM_MAP_PNG_BASE64.length / MockDaemonSim.MAP_CHUNK);
+    for (let i = 0; i < total; i += 1) {
+      const frame: Frame = {
+        type: "navigation_map", request_id: requestId, map_sha256: this.navMapSha,
+        i, n: total,
+        data: SIM_MAP_PNG_BASE64.slice(i * MockDaemonSim.MAP_CHUNK, (i + 1) * MockDaemonSim.MAP_CHUNK),
+      };
+      if (i === 0) {
+        Object.assign(frame, {
+          format: "png", bytes: SIM_MAP_PNG_BYTES, width: SIM_MAP_WIDTH,
+          height: SIM_MAP_HEIGHT, resolution: SIM_MAP_RESOLUTION,
+          origin: { ...SIM_MAP_ORIGIN },
+        });
+      }
+      frames.push(frame);
+    }
+    return frames;
+  }
+
+  private static wrapYaw(yaw: number): number {
+    return Math.atan2(Math.sin(yaw), Math.cos(yaw));
+  }
 
   private handleNavigation(frame: Frame, nowMs: number): Frame[] {
     if (!this.capabilities.includes("named_navigation")) return [];
@@ -218,68 +360,237 @@ export class MockDaemonSim {
     if (!MockDaemonSim.isUuid(requestId)) return [];
     const cached = this.navCache.get(requestId);
     if (cached) return [{ ...cached }];
-    const base = (): Frame => ({
-      type: "navigation_status",
-      request_id: requestId,
-      ok: true,
-      state: this.navActive ? "navigating" : "idle",
-      active: this.navActive !== null,
-      ...(this.navActive
-        ? { goal_id: this.navActive.goalId, name: this.navActive.name }
-        : {}),
-      map_sha256: this.navMapSha,
-    });
+    if (this.navMapsSent.has(requestId)) return [];   // a map is answered once per id
+    // The trip as it stands. `withError`: only a `status` request reports the last
+    // trip's error; list and edit replies never inherit it.
+    const base = (withError = false): Frame => {
+      const active = this.navActive;
+      const last = this.navLast;
+      return {
+        type: "navigation_status",
+        request_id: requestId,
+        ok: true,
+        state: active ? active.phase : last ? last.state : "idle",
+        active: active !== null,
+        ...(active ? { goal_id: active.goalId, ...(active.name ? { name: active.name } : {}) }
+          : last ? { goal_id: last.goalId, ...(last.name ? { name: last.name } : {}),
+            ...(withError && last.error ? { error: last.error } : {}) }
+          : {}),
+        ...(this.navGoalPose ? { goal_pose: { ...this.navGoalPose } } : {}),
+        map_sha256: this.navMapSha,
+      };
+    };
+    const refuse = (error: string, more: Frame = {}): Frame =>
+      ({ ...base(), ok: false, error, ...more });
     const action = frame.action;
+    const mapVerb = action === "get_map" || action === "remember_waypoint_at" ||
+      action === "move_waypoint" || action === "rename_waypoint";
+    const key = (name: string) => name.toLocaleLowerCase();
+    const name = String(frame.name ?? "").trim().replace(/\s+/g, " ");
+    const expected = typeof frame.expected_saved_at_unix === "number"
+      ? frame.expected_saved_at_unix : undefined;
+    const sha = frame.map_sha256;
+    // The gateway refuses a fingerprint that is not 64 hex characters; the navigation
+    // manager refuses one that is not the active map.
+    const badMap = (what: string) =>
+      typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)
+        ? `navigation ${String(action)} requires the map_sha256 ${what}`
+        : sha !== this.navMapSha
+          ? "the robot's map has changed since this was placed; load the map again" : "";
+    const headingThere = () => this.navActive !== null &&
+      key(this.navActive.name) === key(name) && name !== "";
+    const noPlace = () => `no place named '${name}' exists on the active map`;
+    // A waypoint someone else changed since the client last saw it.
+    const changed = (waypoint: { savedAt: number; name: string }) =>
+      expected !== undefined && waypoint.savedAt !== expected
+        ? `'${waypoint.name}' was changed by someone else; reload the places and try again`
+        : "";
+    let extra: Frame[] = [];
     let result = base();
-    if (action === "list_waypoints") {
+
+    // A start the robot cannot carry out. From idle the trip is RECORDED as failed under
+    // its goal id (and that is the reply); with a trip running, that trip is left alone
+    // and the reply describes it.
+    const failStart = (goalId: string, goalName: string, error: string): Frame => {
+      if (this.navActive) return refuse(error);
+      this.navLast = { state: "failed", goalId, name: goalName, error };
+      this.navGoalPose = null;
+      return { ...base(), ok: false, error };
+    };
+
+    const begin = (goalId: string, goalName: string,
+      goal: { x: number; y: number; yaw: number }, faceTravel: boolean, note?: string) => {
+      const old = this.navActive;
+      if (old && old.phase === "starting") {
+        // Its goal is on its way to Nav2: the robot will not replace it yet.
+        result = refuse("the previous trip is just starting; try again in a moment");
+        return;
+      }
+      if (old) {
+        // The single client owns every trip here, so a new start replaces a running one,
+        // as the robot does for the trip's owner: the old goal ends "canceled".
+        extra = [{
+          type: "navigation_status", ok: true, state: "canceled", active: false,
+          goal_id: old.goalId, ...(old.name ? { name: old.name } : {}),
+          map_sha256: this.navMapSha, error: "replaced by a new goal",
+        }];
+      }
+      // A trip that replaces one already getting ready inherits the wait.
+      const preparing = old?.phase === "preparing" ? old.readyAtMs
+        : this.navPrepareMs > 0 ? nowMs + this.navPrepareMs : 0;
+      this.navActive = {
+        goalId, name: goalName, startedMs: nowMs, faceTravel,
+        phase: preparing ? "preparing" : "starting", readyAtMs: preparing,
+        from: { ...this.navPose }, goal,
+      };
+      this.navLast = null;
+      // Without a heading the robot works one out only when the goal is sent: until
+      // then the reported yaw is a placeholder.
+      this.navGoalPose = { ...goal, ...(faceTravel ? { yaw: 0 } : {}) };
+      result = { ...base(), ...(note ? { error: note } : {}) };
+    };
+
+    if ((mapVerb && !this.capabilities.includes("navigation_map")) ||
+        (action === "start_pose" && !this.capabilities.includes("navigation_goal_pose"))) {
+      result = refuse(`unknown navigation action ${String(action)}`);
+    } else if (action === "get_map") {
+      if (!this.navHasMap) {
+        result = refuse("could not read active map");
+      } else {
+        this.navMapsSent.add(requestId);
+        return this.mapFrames(requestId);
+      }
+    } else if (action === "list_waypoints") {
       result.waypoints = [...this.navWaypoints.values()]
         .sort((a, b) => a.name.localeCompare(b.name))
-        .map((waypoint) => ({
-          name: waypoint.name,
-          saved_at_unix: waypoint.savedAt,
-        }));
+        .map((waypoint) => this.waypointFrame(waypoint));
     } else if (action === "remember_waypoint") {
-      const name = String(frame.name ?? "").trim();
       if (!name || this.navActive) {
-        result = { ...base(), ok: false,
-          error: !name ? "waypoint name must not be empty" : "navigation is active" };
+        result = refuse(!name ? "waypoint name must not be empty"
+          : "cannot remember a waypoint while navigation is active");
       } else {
-        const key = name.toLocaleLowerCase();
-        const replaced = this.navWaypoints.has(key);
-        this.navWaypoints.set(key, { name, savedAt: nowMs / 1000 });
+        const replaced = this.navWaypoints.has(key(name));
+        this.navWaypoints.set(key(name), { name, savedAt: nowMs / 1000,
+          ...this.navPose, source: "driven", verified: true });
         result = { ...base(), name, replaced };
       }
-    } else if (action === "delete_waypoint") {
-      const name = String(frame.name ?? "").trim();
-      const deleted = !this.navActive && this.navWaypoints.delete(name.toLocaleLowerCase());
-      result = { ...base(), ok: deleted, name, deleted,
-        ...(!deleted ? { error: this.navActive ? "navigation is active" : "waypoint not found" } : {}) };
-    } else if (action === "start") {
-      const name = String(frame.name ?? "").trim();
-      const goalId = String(frame.goal_id ?? "");
-      const waypoint = this.navWaypoints.get(name.toLocaleLowerCase());
-      if (!waypoint || this.navActive || !goalId) {
-        result = { ...base(), ok: false,
-          error: !waypoint ? "waypoint not found" : this.navActive ? "navigation is active" : "goal_id missing" };
+    } else if (action === "remember_waypoint_at" || action === "move_waypoint") {
+      const existing = this.navWaypoints.get(key(name));
+      const posed = typeof frame.x === "number" && typeof frame.y === "number";
+      const problem = typeof frame.name !== "string" ? `navigation ${action} requires a name`
+        : !posed ? `navigation ${action} requires numeric x and y`
+        : typeof frame.yaw !== "number" ? `navigation ${action} requires a numeric yaw`
+        : badMap("the pose was placed on") ? badMap("the pose was placed on")
+        : !name ? "waypoint name must not be empty"
+        : headingThere() ? "the robot is on its way to that place; wait or cancel"
+        : action === "move_waypoint" && !existing ? noPlace()
+        : action === "move_waypoint" && existing && changed(existing) ? changed(existing)
+        : "";
+      const placed = !problem
+        ? this.placePose(frame.x as number, frame.y as number) : null;
+      if (problem || !placed || "error" in placed) {
+        result = refuse(problem || (placed && "error" in placed ? placed.error : ""),
+          { name });
       } else {
-        this.navActive = { goalId, name: waypoint.name, startedMs: nowMs };
-        result = { ...base(), state: "navigating", active: true,
-          goal_id: goalId, name: waypoint.name };
+        const waypoint = {
+          name: action === "move_waypoint" ? existing!.name : name,
+          savedAt: nowMs / 1000, x: placed.x, y: placed.y,
+          yaw: MockDaemonSim.wrapYaw(frame.yaw as number),
+          source: "placed", verified: false,
+        };
+        this.navWaypoints.set(key(name), waypoint);
+        result = { ...base(), name: waypoint.name, waypoint: this.waypointFrame(waypoint),
+          ...(action === "remember_waypoint_at" ? { replaced: existing !== undefined } : {}),
+          ...(placed.note ? { error: placed.note } : {}) };
+      }
+    } else if (action === "rename_waypoint") {
+      const existing = this.navWaypoints.get(key(name));
+      const newName = typeof frame.new_name === "string"
+        ? frame.new_name.trim().replace(/\s+/g, " ") : "";
+      const clash = key(newName) !== key(name) ? this.navWaypoints.get(key(newName)) : undefined;
+      const problem = typeof frame.name !== "string" ? "navigation rename_waypoint requires a name"
+        : badMap("it was made on") ? badMap("it was made on")
+        : !newName ? "navigation rename_waypoint requires a new_name"
+        : headingThere() ? "the robot is on its way to that place; wait or cancel"
+        : !existing ? noPlace()
+        : changed(existing) ? changed(existing)
+        : clash ? `a place named '${clash.name}' already exists on this map` : "";
+      if (problem || !existing) {
+        result = refuse(problem, { name });
+      } else {
+        const renamed = { ...existing, name: newName, savedAt: nowMs / 1000 };
+        this.navWaypoints.delete(key(name));
+        this.navWaypoints.set(key(newName), renamed);
+        // `name` is the waypoint as it is now called.
+        result = { ...base(), name: newName, waypoint: this.waypointFrame(renamed) };
+      }
+    } else if (action === "delete_waypoint") {
+      const existing = this.navWaypoints.get(key(name));
+      const problem = this.navActive ? "cannot delete a waypoint while navigation is active"
+        : !existing ? noPlace()
+        : expected !== undefined && existing.savedAt !== expected
+          ? "waypoint changed after deletion was prepared; prepare it again" : "";
+      const deleted = !problem && this.navWaypoints.delete(key(name));
+      result = { ...base(), ok: deleted, name, deleted,
+        ...(!deleted ? { error: problem } : {}) };
+    } else if ((action === "start" || action === "start_pose") && this.safety === "latched") {
+      // The robot refuses the goal outright while the software E-stop is latched.
+      result = refuse("software E-stop is active", { state: "unavailable" });
+    } else if (action === "start") {
+      const goalId = String(frame.goal_id ?? "");
+      const waypoint = this.navWaypoints.get(key(name));
+      if (!MockDaemonSim.isUuid(goalId)) {
+        result = refuse("navigation start requires a UUID goal_id");
+      } else if (!waypoint) {
+        result = failStart(goalId, name, noPlace());
+      } else {
+        begin(goalId, waypoint.name,
+          { x: waypoint.x, y: waypoint.y, yaw: waypoint.yaw }, false);
+      }
+    } else if (action === "start_pose") {
+      const goalId = String(frame.goal_id ?? "");
+      const posed = typeof frame.x === "number" && typeof frame.y === "number";
+      const malformed = !MockDaemonSim.isUuid(goalId)
+        ? "navigation start_pose requires a UUID goal_id"
+        : !posed ? "navigation start_pose requires numeric x and y"
+        : "yaw" in frame && typeof frame.yaw !== "number"
+          ? "navigation start_pose requires a numeric yaw"
+        : typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)
+          ? badMap("the pose was placed on") : "";
+      if (malformed) {
+        result = refuse(malformed);              // the gateway's answer: no trip recorded
+      } else if (badMap("")) {
+        result = failStart(goalId, "", badMap(""));
+      } else {
+        const placed = this.placePose(frame.x as number, frame.y as number);
+        if ("error" in placed) {
+          result = failStart(goalId, "", placed.error);
+        } else {
+          const faceTravel = typeof frame.yaw !== "number";
+          begin(goalId, "", { x: placed.x, y: placed.y,
+            yaw: faceTravel ? 0 : MockDaemonSim.wrapYaw(frame.yaw as number) },
+          faceTravel, placed.note);
+        }
       }
     } else if (action === "cancel") {
       const requestedGoal = String(frame.goal_id ?? "");
       if (this.navActive && (!requestedGoal || requestedGoal === this.navActive.goalId)) {
-        result = { ...base(), state: "canceled", active: false,
-          goal_id: this.navActive.goalId, name: this.navActive.name };
+        this.navLast = { state: "canceled", goalId: this.navActive.goalId,
+          name: this.navActive.name };
         this.navActive = null;
+        result = base();
+      } else if (!this.navActive) {
+        result = base(true);                     // nothing to cancel: ok, as on the robot
       } else {
-        result = { ...base(), ok: false, error: "navigation goal_id does not match" };
+        result = refuse("navigation goal_id does not match");
       }
-    } else if (action !== "status") {
-      result = { ...base(), ok: false, error: `unknown navigation action ${String(action)}` };
+    } else if (action === "status") {
+      result = base(true);
+    } else {
+      result = refuse(`unknown navigation action ${String(action)}`);
     }
     this.rememberReply(this.navCache, requestId, result);
-    return [{ ...result }];
+    return [...extra, { ...result }];
   }
 
   private sensorStatus(requestId: string, ok = true, error?: string): Frame {
@@ -292,6 +603,12 @@ export class MockDaemonSim {
       lidar_max_points: this.sensorLidarMaxPoints,
       lidar_available: true,
       imu_available: true,
+      // True only once a pose has actually gone out: the reply that turns the stream on
+      // always says false, as on the robot.
+      ...(this.capabilities.includes("navigation_map")
+        ? { pose_hz: this.sensorPoseHz,
+            pose_available: this.sensorPoseHz > 0 && this.sensorPoseSent && this.localized }
+        : {}),
       ...(error ? { error } : {}),
     };
   }
@@ -308,6 +625,10 @@ export class MockDaemonSim {
       if (typeof frame.imu_hz === "number") this.sensorImuHz = frame.imu_hz;
       if (typeof frame.lidar_max_points === "number")
         this.sensorLidarMaxPoints = frame.lidar_max_points;
+      if (typeof frame.pose_hz === "number" && this.capabilities.includes("navigation_map")) {
+        if (this.sensorPoseHz === 0 || frame.pose_hz === 0) this.sensorPoseSent = false;
+        this.sensorPoseHz = frame.pose_hz;
+      }
       result = this.sensorStatus(requestId);
     } else if (frame.action === "status") {
       result = this.sensorStatus(requestId);
@@ -667,25 +988,75 @@ export class MockDaemonSim {
       out.push(this.imuFrame(nowMs));
     }
 
+    if (this.navActive && this.safety === "latched") {
+      // Latching mid-trip cancels it, as the navigation manager does on the E-stop.
+      const active = this.navActive;
+      this.navLast = { state: "canceled", goalId: active.goalId, name: active.name,
+        error: "software E-stop activated" };
+      this.navActive = null;
+      out.push({
+        type: "navigation_status", ok: true, state: "canceled", active: false,
+        goal_id: active.goalId, ...(active.name ? { name: active.name } : {}),
+        map_sha256: this.navMapSha, error: "software E-stop activated",
+      });
+    }
     if (this.navActive) {
-      const elapsed = Math.max(0, nowMs - this.navActive.startedMs);
-      const remaining = Math.max(0, 1.5 - elapsed / 1000);
-      if (remaining === 0) {
-        out.push({
-          type: "navigation_status", ok: true, state: "succeeded", active: false,
-          goal_id: this.navActive.goalId, name: this.navActive.name,
-          map_sha256: this.navMapSha, distance_remaining_m: 0,
-          estimated_time_remaining_s: 0, number_of_recoveries: 0,
-        });
-        this.navActive = null;
+      const active = this.navActive;
+      const common = () => ({
+        type: "navigation_status", ok: true, goal_id: active.goalId,
+        ...(active.name ? { name: active.name } : {}),
+        goal_pose: { ...active.goal }, map_sha256: this.navMapSha,
+      });
+      if (active.phase === "preparing" && nowMs < active.readyAtMs) {
+        out.push({ ...common(), goal_pose: { ...this.navGoalPose! },
+          state: "preparing", active: true });
       } else {
-        out.push({
-          type: "navigation_status", ok: true, state: "navigating", active: true,
-          goal_id: this.navActive.goalId, name: this.navActive.name,
-          map_sha256: this.navMapSha, distance_remaining_m: remaining * 0.4,
-          estimated_time_remaining_s: remaining, number_of_recoveries: 0,
-        });
+        if (active.phase !== "navigating") {
+          // The goal goes to Nav2 now: the trip is timed and headed from here.
+          active.phase = "navigating";
+          active.startedMs = nowMs;
+          active.from = { ...this.navPose };
+          if (active.faceTravel) {
+            const dx = active.goal.x - active.from.x, dy = active.goal.y - active.from.y;
+            active.goal.yaw = Math.hypot(dx, dy) > 0.05 ? Math.atan2(dy, dx) : active.from.yaw;
+          }
+          this.navGoalPose = { ...active.goal };
+        }
+        const elapsed = Math.max(0, nowMs - active.startedMs);
+        const remaining = Math.max(0, 1.5 - elapsed / 1000);
+        const progress = 1 - remaining / 1.5;
+        const span = Math.hypot(active.goal.x - active.from.x, active.goal.y - active.from.y);
+        if (remaining === 0) {
+          this.navPose = { ...active.goal };
+          const waypoint = active.name
+            ? this.navWaypoints.get(active.name.toLocaleLowerCase()) : undefined;
+          if (waypoint) waypoint.verified = true;
+          this.navLast = { state: "succeeded", goalId: active.goalId, name: active.name };
+          out.push({ ...common(), state: "succeeded", active: false,
+            distance_remaining_m: 0, estimated_time_remaining_s: 0,
+            number_of_recoveries: 0 });
+          this.navActive = null;
+        } else {
+          this.navPose = {
+            x: active.from.x + (active.goal.x - active.from.x) * progress,
+            y: active.from.y + (active.goal.y - active.from.y) * progress,
+            yaw: span > 0.01
+              ? Math.atan2(active.goal.y - active.from.y, active.goal.x - active.from.x)
+              : active.goal.yaw,
+          };
+          out.push({ ...common(), state: "navigating", active: true,
+            distance_remaining_m: span * (1 - progress),
+            estimated_time_remaining_s: remaining, number_of_recoveries: 0 });
+        }
       }
+    }
+    if (this.sensorPoseHz > 0 && this.localized &&
+        (this.sensorLastPoseMs === null ||
+         nowMs - this.sensorLastPoseMs >= 1000 / this.sensorPoseHz)) {
+      this.sensorLastPoseMs = nowMs;
+      this.sensorPoseSent = true;
+      out.push({ type: "map_pose", stamp: this.sensorStamp(nowMs),
+        map_sha256: this.navMapSha, ...this.navPose });
     }
 
     // Watchdog: arrival-keyed like the real one — armed by the first control frame, trips on
