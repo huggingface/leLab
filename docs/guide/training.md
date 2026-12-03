@@ -29,7 +29,6 @@ Two things to know before ticking the boxes:
 - **Progress and failures show on the dataset card in My Stuff.** A requested map renders muted
   until it's produced; finished maps are downloadable and selectable in the episode viewer.
 
-
 ## Train a policy
 
 On the **Training** page (beta):

@@ -36,18 +36,18 @@ and a fullscreen button appears while connected.
 Click the video first so the page has keyboard focus. The legend on the page is the source of
 truth; the defaults are:
 
-| Keys                                     | Action                                       |
-| ---------------------------------------- | -------------------------------------------- |
-| `I` / `K`                                | Base forward / reverse                       |
-| `J` / `L`                                | Base turn left / right                       |
-| `U` / `O`                                | Lift                                         |
+| Keys                                                 | Action                                          |
+| ---------------------------------------------------- | ----------------------------------------------- |
+| `I` / `K`                                            | Base forward / reverse                          |
+| `J` / `L`                                            | Base turn left / right                          |
+| `U` / `O`                                            | Lift                                            |
 | `Q`/`E`, `W`/`S`, `A`/`D`, `Z`/`X`, `R`/`F`, `T`/`G` | Move the selected arm (keys depend on the mode) |
-| `Y` / `H`                                | Arm up / down (A3)                           |
-| `M`                                      | Switch arm mode                              |
-| `Enter`                                  | Switch arm (left / right)                    |
-| `Space`                                  | E-STOP                                       |
-| `P`                                      | Reset latch                                  |
-| `C`                                      | Reset                                        |
+| `Y` / `H`                                            | Arm up / down (A3)                              |
+| `M`                                                  | Switch arm mode                                 |
+| `Enter`                                              | Switch arm (left / right)                       |
+| `Space`                                              | E-STOP                                          |
+| `P`                                                  | Reset latch                                     |
+| `C`                                                  | Reset                                           |
 
 There are two arm modes: **per-motor** drives each joint directly, and **cartesian** (on the L2,
 **cylindrical**) moves the gripper through space. The sensitivity slider sets the speed.
@@ -83,7 +83,6 @@ Three commands, always available:
 - **"Motion activation blocked"**: the arms couldn't power up; the banner says why (often a joint
   outside its range).
 
-
 ## VR {#vr}
 
 Immersive control from a WebXR headset (Quest). Grip squeezes to move — a clutch — and the
@@ -106,7 +105,6 @@ before you put the headset on.
 VR runs from a **hosted web page**. There's nothing to install on the
 headset: you open a URL in the headset's browser and you're in.
 
-
 ### The handoff link
 
 You don't want to type a URL into a headset. Open the VR page with the robot code already in the
@@ -118,7 +116,6 @@ https://lab.norirobotics.com/nori/vr?room=<robot-serial>
 
 The `?room=` is a convenience only — it pre-fills the **Robot code** field so nobody has to type a
 serial on a VR keyboard. You can also just open the page bare and type the code in.
-
 
 ### Requirements
 
@@ -246,9 +243,6 @@ bitrate loop is actively cutting the robot's encoder rate to keep frames flowing
 softer picture, not a black one. If the feed is black _and_ `videoNet` shows heavy loss that
 never recovers, the link can't sustain even the ~150 kbps floor; move either end to a better
 network or a TURN relay path.
-
-
-
 
 ### The picture is low-res and choppy
 

@@ -11,9 +11,9 @@ For developers and researchers who want to run their own low-latency control loo
 **Every robot ships as a default product. Going to dev mode is a destructive transition you choose on your own unit.**
 You may try the normal product first, then convert. (A small number of units [ship already in dev posture](#shipped-as-dev))
 
-**The transition is one-way and permanent.** The process wipes the unit's identity and credentials, removing it from Nori's servers. There is no field path back (you will have to request us to mail you a new SD card). 
+**The transition is one-way and permanent.** The process wipes the unit's identity and credentials, removing it from Nori's servers. There is no field path back (you will have to request us to mail you a new SD card).
 
-After the transition you own the box entirely: obtain SSH access with your own key (you add it at handover, password auth then turns off, your private key never reaches Nori), and you gain an open ROS 2 graph on your LAN. 
+After the transition you own the box entirely: obtain SSH access with your own key (you add it at handover, password auth then turns off, your private key never reaches Nori), and you gain an open ROS 2 graph on your LAN.
 
 **You can write programs for your Nori, including using the SDK, without transitioning to dev mode.** If you are uncertain if this mode is right for you, feel free to contact support to discuss.
 
@@ -21,12 +21,11 @@ After the transition you own the box entirely: obtain SSH access with your own k
 
 You can find the field for conversion on the robot face, within settings under "Developer Mode." Upon pressing "Convert," a list of warnings will be displayed. Acknowledge these and continue. The conversion may take a few minutes.
 
-LAN-access is the only way to reach the robot afterwards, so ensure you are on a network which allows device-to-device connection. 
+LAN-access is the only way to reach the robot afterwards, so ensure you are on a network which allows device-to-device connection.
 
 A temporary password and the robot's IP address will be displayed to you. Make sure you record these down before dismissing the message.
 
 You will be able to access the robot right away via SSH. If you want the open ROS graph, you must restart the robot first.
-
 
 ## What you get to code against
 
@@ -74,7 +73,6 @@ The first holds even if you bypass ROS and drive the servos over serial; the oth
 - **Software updates from Nori.** Developer units have no automatic updates for now.
 - **Nori's standing access.** Nori's SSH keys and credentials are removed and the robot leaves
   Nori's network until you open a support session (below).
-
 
 ## Trust boundary
 
