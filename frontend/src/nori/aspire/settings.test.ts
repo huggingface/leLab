@@ -75,6 +75,15 @@ describe("agent settings", () => {
     expect(fields.budget).toEqual(taskFields(DEFAULT_SETTINGS).budget);
     expect(() => taskFields({ ...settings, iterationAttempts: 0 })).toThrow();
   });
+  it("requests review of an existing hosted task or phase", () => {
+    const settings = { ...DEFAULT_SETTINGS, ...iterationSettings(DEFAULT_SETTINGS), iterationAttempts: 1 };
+    const id = "a12a20d4-8608-4ee6-94ac-df295615782b";
+    for (const ref of [id, id + "/1"]) {
+      expect(taskFields(settings, undefined, ref).constraints.harness_iteration).toEqual({ attempts: 1, resume_from: ref });
+    }
+    expect(() => taskFields(settings, undefined, id + "/0")).toThrow();
+    expect(() => taskFields(DEFAULT_SETTINGS, undefined, id)).toThrow();
+  });
   it("calls a bad table height invalid instead of guessing", () => {
     expect(parseTableZ("")).toBeNull();
     expect(parseTableZ("76")).toBe("invalid");
