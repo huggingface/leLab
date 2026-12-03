@@ -301,6 +301,8 @@ const Agent = () => {
   const [goal, setGoal] = useState(loadGoal);
   useEffect(() => { saveGoal(goal); }, [goal]);
   const [settings, setSettings] = useState<AgentSettings>(loadSettings);
+  const [resumeId, setResumeId] = useState("");
+  const resumeFrom = settings.iterateHarness ? resumeId.trim() : "";
   const [showSettings, setShowSettings] = useState(true);
   const tune = (patch: Partial<AgentSettings>) => setSettings((s) => { const n = { ...s, ...patch }; saveSettings(n); return n; });
   const badTable = parseTableZ(settings.tableZ) === "invalid";
@@ -405,7 +407,7 @@ const Agent = () => {
   };
 
   const start = async (clearFirst = false) => {
-    if (busy || !goal.trim() || !robot || badTable) return;
+    if (busy || (!goal.trim() && !resumeFrom) || !robot || badTable) return;
     if (latchHint && !clearFirst) { setConfirmClear(true); return; }   // ask once; the dialog calls start(true)
     setBusy(true); setError(null);
     if (clearFirst) {
@@ -418,17 +420,18 @@ const Agent = () => {
     }
     note(`start requested on ${robot}`);
     try {
-      const saved = selectedHarness && customer && settings.harness !== "nori"
+      const saved = !resumeFrom && selectedHarness && customer && settings.harness !== "nori"
         ? listHarnesses(customer.id, settings.model, settings.harness).find((h) => h.id === selectedHarness) : undefined;
-      if (selectedHarness && !saved) throw new Error("This local harness is unavailable. Choose another harness.");
-      const fields = taskFields(settings, saved?.snapshot);
+      if (!resumeFrom && selectedHarness && !saved) throw new Error("This local harness is unavailable. Choose another harness.");
+      const fields = taskFields(settings, saved?.snapshot, resumeFrom);
       await yieldRobot();
       const r = await api.start({
-        robot, instruction: goal.trim(), budget: fields.budget,
+        robot, instruction: resumeFrom ? "" : goal.trim(), budget: fields.budget,
         constraints: fields.constraints,
         caller: { kind: "lab_agent_page" },
       });
       attach(r.task_id, fields.constraints.operator_presence === true);
+      setResumeId("");
       if (settings.harness !== "nori" && customer) {
         try { rememberHarnessTask(customer.id, r.task_id); }
         catch { setError("Local storage is unavailable. Keep this tab open to save the harness when storage is available."); }
@@ -530,11 +533,11 @@ const Agent = () => {
             <div className="flex shrink-0 flex-col gap-2 rounded-md border border-nori-h14131a/10 bg-nori-hf6f4eb p-4 text-nori-h14131a shadow-sm">
               <span className="font-mono text-[11px] uppercase tracking-[0.18em] text-nori-hb06a1c">// goal</span>
               <Textarea
-                value={goal}
+                value={resumeFrom ? "" : goal}
                 onChange={(e) => setGoal(e.target.value)}
-                placeholder="Describe the task, e.g. 'Pick up the can on the table. Use the left arm.'"
+                placeholder={resumeFrom ? "The previous run supplies the goal." : "Describe the task, e.g. 'Pick up the can on the table. Use the left arm.'"}
                 className="min-h-[80px] resize-none border-nori-h14131a/12 bg-nori-hfffdf7"
-                disabled={active}
+                disabled={active || !!resumeFrom}
               />
               {showSettings && (
                 <>
@@ -597,13 +600,17 @@ const Agent = () => {
                       iterate harness
                     </label>
                     {settings.iterateHarness && <>
-                      <label className="flex items-center gap-1.5">attempts
+                      <label className="flex items-center gap-1.5" title="Review the pending attempt first using its original goal, toolbox, model and reset instruction.">Resume pending review
+                        <input value={resumeId} placeholder="Previous task ID (optional)" onChange={(e) => setResumeId(e.target.value)}
+                          className="w-72 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
+                      </label>
+                      <label className="flex items-center gap-1.5">{resumeFrom ? "total attempts including previous" : "attempts"}
                         <input type="number" min={1} step={1} value={settings.iterationAttempts || ""}
                           onChange={(e) => tune({ iterationAttempts: Number(e.target.value) })}
                           className="w-16 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
                       </label>
                       <label className="flex items-center gap-1.5">reset between attempts
-                        <input value={settings.resetTask} placeholder="Optional scene reset instruction"
+                        <input disabled={!!resumeFrom} value={resumeFrom ? "" : settings.resetTask} placeholder={resumeFrom ? "From previous run" : "Optional scene reset instruction"}
                           onChange={(e) => tune({ resetTask: e.target.value })}
                           className="w-64 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
                       </label>
@@ -644,9 +651,9 @@ const Agent = () => {
                 ) : <span />}
                 <div className="flex items-center gap-2">
                   {!active ? (
-                    <Button size="sm" onClick={() => void start()} disabled={busy || !robot || !goal.trim() || badTable}
+                    <Button size="sm" onClick={() => void start()} disabled={busy || !robot || (!goal.trim() && !resumeFrom) || badTable}
                       className="rounded-md bg-nori-h8ab135 text-foreground hover:bg-nori-h799c2a" title={robot ? undefined : "Pair a robot first"}>
-                      <Play className="mr-2 h-4 w-4" /> Start
+                      <Play className="mr-2 h-4 w-4" /> {resumeFrom ? "Review and resume" : "Start"}
                     </Button>
                   ) : (
                     <Button size="sm" variant="secondary" onClick={stop}

@@ -109,10 +109,13 @@ export function iterationSettings(s: AgentSettings): Partial<AgentSettings> {
 }
 
 /** The request fields these settings add to a task. */
-export function taskFields(s: AgentSettings, saved?: HarnessSnapshot): Pick<StartBody, "budget"> & { constraints: Record<string, unknown> } {
+export function taskFields(s: AgentSettings, saved?: HarnessSnapshot, resumeFrom = ""): Pick<StartBody, "budget"> & { constraints: Record<string, unknown> } {
   if (saved && (saved.model !== s.model || s.harness !== (saved.interface === "codex-toolbox-v1" ? "codex" : "authored"))) throw new Error("Choose a harness for this model.");
   if (s.iterateHarness && (s.harness !== "codex" || !Number.isSafeInteger(s.iterationAttempts) || s.iterationAttempts < 1)) {
     throw new Error("Choose a Codex model and a positive whole number of attempts.");
+  }
+  if (resumeFrom && (!s.iterateHarness || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:\/[1-9]\d*)?$/i.test(resumeFrom))) {
+    throw new Error("Enter the previous hosted task UUID, optionally followed by its phase number.");
   }
   const table = parseTableZ(s.tableZ);
   const depth = s.depthModel === "none"
@@ -129,7 +132,7 @@ export function taskFields(s: AgentSettings, saved?: HarnessSnapshot): Pick<Star
       primitives: s.iterateHarness ? "codex-iteration-loop" : s.harness === "nori" ? s.primitives : s.harness,
       ...(saved ? { saved_harness: saved } : {}),
       ...(typeof table === "number" ? { table_z: table } : {}),
-      ...(s.iterateHarness ? { harness_iteration: { attempts: s.iterationAttempts, reset_task: s.resetTask.trim() } } : s.continueS > 0 ? { continue_s: clamp(Math.round(s.continueS), CONTINUE_S) } : {}),
+      ...(s.iterateHarness ? { harness_iteration: { attempts: s.iterationAttempts, ...(resumeFrom ? { resume_from: resumeFrom } : { reset_task: s.resetTask.trim() }) } } : s.continueS > 0 ? { continue_s: clamp(Math.round(s.continueS), CONTINUE_S) } : {}),
     },
   };
 }
