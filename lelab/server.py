@@ -2043,7 +2043,8 @@ def _aspire_task_client(request: Request, task_id: str | None = None) -> NoriCli
 @app.post("/nori/aspire/tasks", status_code=202)
 def nori_aspire_start(body: NoriAspireStartBody, request: Request):
     """Queue an ASPIRE task on a paired robot; the configured worker runs it."""
-    client = _aspire_task_client(request)
+    iteration = (body.constraints or {}).get("harness") == "codex-iteration-loop"
+    client = _nori_client(request) if iteration else _aspire_task_client(request)
     return _nori_proxy(lambda: client.aspire_start_task(body.model_dump(exclude_none=True)))
 
 
@@ -2051,6 +2052,12 @@ def nori_aspire_start(body: NoriAspireStartBody, request: Request):
 def nori_aspire_task(task_id: str, request: Request):
     client = _aspire_task_client(request, task_id)
     return _nori_proxy(lambda: client.aspire_get_task(task_id))
+
+
+@app.get("/nori/aspire/tasks/{task_id}/iteration-files/{name}")
+def nori_aspire_iteration_file(task_id: str, name: str, request: Request):
+    client = _nori_client(request)
+    return _nori_proxy(lambda: client.aspire_iteration_file(task_id, name))
 
 
 @app.get("/nori/aspire/tasks/{task_id}/events")

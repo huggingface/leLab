@@ -272,6 +272,19 @@ def _aspire_client(monkeypatch, calls):
     monkeypatch.setattr(server, "NoriClient", Fake)
 
 
+def test_harness_iteration_uses_hosted_worker_with_local_agent_configured(client: TestClient, monkeypatch):
+    calls = []
+    _aspire_client(monkeypatch, calls)
+    monkeypatch.setenv("NORI_LOCAL_AGENT_ROOT", "/unused")
+    headers = {"X-Nori-JWT": "jwt-1"}
+    body = {"robot": "mock", "instruction": "inspect", "constraints": {"harness": "codex-iteration-loop"}}
+    response = client.post("/nori/aspire/tasks", json=body, headers=headers)
+    assert response.status_code == 202
+    assert ("aspire_start_task", (body,), {}) in calls
+    response = client.get("/nori/aspire/tasks/uuid/iteration-files/procedure.md", headers=headers)
+    assert response.json()["args"] == ["uuid", "procedure.md"]
+
+
 def test_aspire_proxy_forwards_the_jwt_and_the_bodies(client: TestClient, monkeypatch) -> None:
     calls: list = []
     _aspire_client(monkeypatch, calls)

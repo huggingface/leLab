@@ -547,6 +547,11 @@ class NoriClient:
     def aspire_get_task(self, task_id: str) -> dict[str, Any]:
         return self._request("GET", f"{self.aspire_tasks}/{task_id}")
 
+    def aspire_iteration_file(self, task_id: str, name: str) -> dict[str, str]:
+        from urllib.parse import quote
+
+        return self._request("GET", f"{self.aspire_tasks}/{task_id}/iteration-files/{quote(name, safe='')}")
+
     def aspire_task_events(self, task_id: str, since: int = 0) -> list[dict[str, Any]]:
         """The task's events from `since` as JSON (the page polls; no SSE through the proxy)."""
         return self._request(

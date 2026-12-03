@@ -21,6 +21,7 @@ export interface TaskRecord {
   status: TaskStatus;
   constraints?: Record<string, unknown>;
   authored_harness?: HarnessSnapshot;
+  iteration_files?: string[];
   outcome?: Record<string, unknown> | null;
   waiting_for_answer?: boolean;
   waiting_for_instruction?: boolean;   // a continued task holding the arms for the next instruction
@@ -101,6 +102,8 @@ export function aspireApi(baseUrl: string, fetcher: Fetcher) {
       }
     },
     task: (id: string) => req<TaskRecord>(`/nori/aspire/tasks/${id}`, { action: "Read the task" }),
+    iterationFile: (id: string, name: string) =>
+      req<{ content: string }>(`/nori/aspire/tasks/${id}/iteration-files/${encodeURIComponent(name)}`, { action: "Download iteration file" }),
     events: (id: string, since: number) =>
       req<TaskEvent[]>(`/nori/aspire/tasks/${id}/events?since=${since}&follow=false`, { action: "Read the task's events" }),
     answer: (id: string, text: string) =>

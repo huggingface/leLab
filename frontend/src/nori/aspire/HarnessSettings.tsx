@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { toast } from "@/hooks/use-toast";
 import { EFFORTS, MODELS, PRIMITIVES, modelSpeeds, type AgentSettings } from "./settings";
-import { HARNESSES_CHANGED, copyHarness, deleteHarness, listHarnesses, type SavedHarness } from "./harnesses";
+import { HARNESSES_CHANGED, copyHarness, deleteHarness, importCodexHarness, listHarnesses, type SavedHarness } from "./harnesses";
 
 const selectStyle = "min-w-0 max-w-full rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5";
 const labelStyle = "flex min-w-0 items-center gap-1.5";
@@ -70,7 +70,7 @@ export function HarnessSettings({ settings, tune, owner, selected, onSelect }: P
     onSelect("");
     const harness = codex ? "codex" : settings.harness === "codex" ? "nori" : settings.harness;
     const modelSpeed = modelSpeeds(model).includes(settings.modelSpeed) ? settings.modelSpeed : "standard";
-    tune({ model, harness, modelSpeed });
+    tune({ model, harness, modelSpeed, iterateHarness: settings.iterateHarness && codex });
   }
 
   return (
@@ -133,6 +133,19 @@ export function HarnessSettings({ settings, tune, owner, selected, onSelect }: P
           </select>
         </label>
       )}
+      {owner && settings.iterateHarness && <label className={labelStyle}>Import harness JSON
+        <input type="file" accept=".json,application/json" className="max-w-52" onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (!file) return;
+          try {
+            const id = importCodexHarness(owner, settings.model, await file.text());
+            onSelect(id);
+          } catch (err) {
+            toast({ title: err instanceof Error ? err.message : "Could not import harness.", variant: "destructive" });
+          }
+        }} />
+      </label>}
       {settings.harness !== "nori" && storageError && <span role="alert">Local harness storage is unavailable.</span>}
     </div>
   );

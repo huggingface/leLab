@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { HarnessSettings } from "./HarnessSettings";
-import { DEFAULT_SETTINGS, loadGoal, loadSettings, modelSpeeds, parseTableZ, saveGoal, taskFields } from "./settings";
+import { DEFAULT_SETTINGS, iterationSettings, loadGoal, loadSettings, modelSpeeds, parseTableZ, saveGoal, taskFields } from "./settings";
 
 describe("agent settings", () => {
   it("sends the tunables as constraints and a budget a pick can finish in", () => {
@@ -60,13 +60,20 @@ describe("agent settings", () => {
   it("sends a table height only when one was typed", () => {
     expect(taskFields({ ...DEFAULT_SETTINGS, tableZ: "0.76" }).constraints.table_z).toBe(0.76);
     expect(taskFields(DEFAULT_SETTINGS).constraints).not.toHaveProperty("table_z");
-    const training = taskFields({ ...DEFAULT_SETTINGS, trainingLoop: true, continueS: 90 });
-    expect(training.constraints.training_loop).toBe(true);
-    expect(training.constraints).not.toHaveProperty("continue_s");
-    expect(training.budget).toEqual(taskFields(DEFAULT_SETTINGS).budget);
     expect(taskFields(DEFAULT_SETTINGS).constraints).not.toHaveProperty("continue_s");     // off unless asked
     expect(taskFields({ ...DEFAULT_SETTINGS, continueS: 90 }).constraints.continue_s).toBe(90);
     expect(taskFields({ ...DEFAULT_SETTINGS, continueS: 999 }).constraints.continue_s).toBe(300);
+  });
+  it("submits one hosted iteration task with a per-attempt budget", () => {
+    const settings = { ...DEFAULT_SETTINGS, ...iterationSettings(DEFAULT_SETTINGS), continueS: 90, resetTask: " Restore box. " };
+    const fields = taskFields(settings);
+    expect(fields.constraints).toMatchObject({ harness: "codex-iteration-loop", primitives: "codex-iteration-loop", model: "gpt-6.2-astra",
+      reasoning_effort: "high", model_speed: "ultrafast", harness_iteration: { attempts: 6, reset_task: "Restore box." },
+      home: true, learn: false, use_learned_entries: false });
+    expect(fields.constraints).not.toHaveProperty("continue_s");
+    expect(fields.constraints).not.toHaveProperty("training_loop");
+    expect(fields.budget).toEqual(taskFields(DEFAULT_SETTINGS).budget);
+    expect(() => taskFields({ ...settings, iterationAttempts: 0 })).toThrow();
   });
   it("calls a bad table height invalid instead of guessing", () => {
     expect(parseTableZ("")).toBeNull();
