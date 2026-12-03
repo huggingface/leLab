@@ -548,6 +548,7 @@ const Agent = () => {
                       iterate harness
                     </label>
                     {settings.iterateHarness && <>
+                      <span>The arm homes after each attempt and scene reset.</span>
                       <label className="flex items-center gap-1.5" title="Review the pending attempt first using its original goal, toolbox, model and reset instruction.">Resume pending review
                         <input value={resumeId} placeholder="Previous task ID (optional)" onChange={(e) => setResumeId(e.target.value)}
                           className="w-72 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
