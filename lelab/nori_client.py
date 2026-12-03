@@ -214,9 +214,7 @@ class NoriClient:
         room refuses a session without one ("no session grant presented"), so these
         must be forwarded, not dropped."""
         params = {
-            key: value
-            for key, value in (("robot_serial", robot_serial), ("dtls_fp", dtls_fp))
-            if value
+            key: value for key, value in (("robot_serial", robot_serial), ("dtls_fp", dtls_fp)) if value
         }
         return self._request("GET", f"{API}/turn/credentials", params=params or None)
 

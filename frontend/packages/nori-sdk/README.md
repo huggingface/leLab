@@ -177,11 +177,11 @@ point on the map.
 const status = await teleop.getNavigationStatus();
 const { map } = await teleop.getNavigationMap({ mapSha256: status.mapSha256 });
 if (!map) throw new Error("no map");
-const image = new Blob([map.png], { type: "image/png" });   // draw it with <img> or a canvas
+const image = new Blob([map.png], { type: "image/png" }); // draw it with <img> or a canvas
 
 // A click at canvas pixel (px, py) on the unscaled image:
 const { x, y } = pixelToMap(map, px, py);
-const started = await teleop.navigateToPose({ x, y }, map.mapSha256);   // MOVES THE ROBOT
+const started = await teleop.navigateToPose({ x, y }, map.mapSha256); // MOVES THE ROBOT
 if (!started.ok || !started.goalId) throw new Error(started.error);
 await teleop.awaitNavigation(started.goalId);
 ```
@@ -210,8 +210,9 @@ map.
   it refuses; fetch the map again. Every `NavigationStatus` carries the active fingerprint.
 - **`navigateToPose()` is a trip like any other.** Without `yaw` the robot ends facing the
   way it travelled. Calling it (or `navigateToWaypoint()`) again while your own trip is
-  running replaces that trip: the old goal ends `canceled` with `error: "replaced by a new
-  goal"`. The robot can refuse the replacement ("try again in a moment") while the
+  running replaces that trip: the old goal ends `canceled` with
+  `error: "replaced by a new goal"`. The robot can refuse the replacement ("try again in a
+  moment") while the
   earlier trip is still starting or being canceled; that reply describes the earlier
   trip, so check `ok` before using its `goalId`. Other sessions are still refused while a
   trip runs.

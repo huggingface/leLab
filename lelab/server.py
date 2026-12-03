@@ -1499,9 +1499,7 @@ def nori_get_customer(request: Request):
 # forwarded JWT; the operator app fetches these at session start instead of holding a
 # static secret. The static-auth-secret never touches LeLab or the browser.
 @app.get("/nori/turn/credentials")
-def nori_turn_credentials(
-    request: Request, robot_serial: str | None = None, dtls_fp: str | None = None
-):
+def nori_turn_credentials(request: Request, robot_serial: str | None = None, dtls_fp: str | None = None):
     # The app asks for a robot-session grant by naming the robot and its own DTLS
     # fingerprint. Dropping them here returned TURN credentials with no grant, and
     # every robot on a private room then refused the session.
