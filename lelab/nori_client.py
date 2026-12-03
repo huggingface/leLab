@@ -202,11 +202,21 @@ class NoriClient:
         """
         return self._request("GET", f"{API}/customers/me/robots")
 
-    def get_turn_credentials(self) -> dict[str, Any]:
+    def get_turn_credentials(
+        self, robot_serial: str | None = None, dtls_fp: str | None = None
+    ) -> dict[str, Any]:
         """GET /turn/credentials — mint short-lived coturn TURN credentials for the
         operator session (backend §2.4). Forwards the JWT; the static-auth-secret
-        stays server-side, only the expiring HMAC credential comes back."""
-        return self._request("GET", f"{API}/turn/credentials")
+        stays server-side, only the expiring HMAC credential comes back.
+
+        With `robot_serial` and `dtls_fp` the backend also mints the robot-session
+        grant bound to that robot and that browser certificate. A robot on a private
+        room refuses a session without one ("no session grant presented"), so these
+        must be forwarded, not dropped."""
+        params = {
+            key: value for key, value in (("robot_serial", robot_serial), ("dtls_fp", dtls_fp)) if value
+        }
+        return self._request("GET", f"{API}/turn/credentials", params=params or None)
 
     def select_robot(self, robot_serial_number: str) -> dict[str, Any]:
         """POST /customers/me/robots/{serial}/select — set the active robot.

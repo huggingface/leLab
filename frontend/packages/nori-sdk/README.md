@@ -167,6 +167,81 @@ Any of these can resolve with `unreachable: true`, meaning the client never got 
 robot's state is **unknown** — not that it stopped. A `navigateToWaypoint()` that resolves
 unreachable may still be driving. Branch on `unreachable` before reading `state` or `active`.
 
+## The map, places by pose, and driving to a point
+
+Robots advertising `navigation_map` share their saved map and every waypoint's pose, and
+accept waypoint edits by pose. Robots advertising `navigation_goal_pose` also drive to a
+point on the map.
+
+```ts
+const status = await teleop.getNavigationStatus();
+const { map } = await teleop.getNavigationMap({ mapSha256: status.mapSha256 });
+if (!map) throw new Error("no map");
+const image = new Blob([map.png], { type: "image/png" }); // draw it with <img> or a canvas
+
+// A click at canvas pixel (px, py) on the unscaled image:
+const { x, y } = pixelToMap(map, px, py);
+const started = await teleop.navigateToPose({ x, y }, map.mapSha256); // MOVES THE ROBOT
+if (!started.ok || !started.goalId) throw new Error(started.error);
+await teleop.awaitNavigation(started.goalId);
+```
+
+Poses are metres and radians in the saved map's frame: x to the right and y up on the
+image, yaw counter-clockwise from +x. `mapToPixel()` and `pixelToMap()` convert to and from
+image pixels for drawing (row 0 is the top). To ask which cell a point is in, use
+`mapToCell()` or `mapContains()`: they apply the robot's rule for points on grid lines and
+edges, which flooring a pixel does not. The image has three values: `MAP_OCCUPIED` (0),
+`MAP_FREE` (255) and `MAP_UNKNOWN` (128).
+
+`getNavigationMap()` takes `timeoutMs` (the whole fetch, 60 s by default) and
+`idleTimeoutMs` (silence before it asks once more, 5 s). Calls made while a fetch is in
+flight share it, and the cached map is dropped when a status reports a different active
+map.
+
+- **Places:** `listWaypoints()` now returns `pose` (`{x, y, yaw}`), `source` and
+  `verified` for each. `rememberWaypointAt(name, pose, mapSha256)`, `moveWaypoint(...)` and
+  `renameWaypoint(...)` edit them; `moveWaypoint`, `renameWaypoint` and `deleteWaypoint`
+  take `expectedSavedAtUnix` so an edit from a stale view is refused.
+- **The robot checks every pose against its map.** It keeps it, moves it up to 0.30 m to
+  stay clear of obstacles, or refuses it. A moved pose still resolves `ok: true`; the reply
+  carries the pose it used (`waypoint` or `goalPose`), with `adjusted: true` and a `note`
+  saying how far. `error` is not set on such a reply: it means a failure and nothing else.
+- **`mapSha256` is the map the pose was placed on.** If the robot has since switched maps
+  it refuses; fetch the map again. Every `NavigationStatus` carries the active fingerprint.
+- **`navigateToPose()` is a trip like any other.** Without `yaw` the robot ends facing the
+  way it travelled. Calling it (or `navigateToWaypoint()`) again while your own trip is
+  running replaces that trip: the old goal ends `canceled` with
+  `error: "replaced by a new goal"`. The robot can refuse the replacement ("try again in a
+  moment") while the
+  earlier trip is still starting or being canceled; that reply describes the earlier
+  trip, so check `ok` before using its `goalId`. Other sessions are still refused while a
+  trip runs.
+- **Starting and waiting.** A start's reply is usually `starting` or `preparing`, and a
+  robot whose navigation was not running can stay in `preparing` for one to three minutes.
+  `awaitNavigation()` now waits 300 s by default (it was 120 s) and answers at once for any
+  of the last 32 finished goals, including one replaced before it was awaited. The two
+  start calls wait 10 s for their acknowledgement (it was 5 s).
+- **Where the robot is:** `configureSensorStreams({ poseHz: 2 })` turns on `onMapPose`
+  (up to 5 Hz). Frames arrive only while the robot is localized on its saved map, so
+  silence means "not localized now": compare a pose's `receivedAtMs` with `Date.now()`
+  and grey it out after a few seconds. Check `mapSha256` before drawing a pose on a map.
+
+### Building against the mock
+
+`MockDaemonSim` (`@nori/sdk/mock`) has a saved map (a 4 m x 3 m room with walls, a
+cabinet and an unseen corner) and behaves as the robot does, including the parts that are
+easy to get wrong in an app:
+
+- A start is acknowledged as `starting`, not `navigating`. Pass `navigationPrepareS` to
+  rehearse the one to three minutes a robot can spend in `preparing`.
+- A redirect sent before the earlier trip is under way is refused ("the previous trip is
+  just starting; try again in a moment").
+- A start the robot cannot carry out is recorded as `failed` under its goal id; with a trip
+  running, that trip is left alone and the reply describes it.
+- `poseAvailable` is false in the reply that turns the pose stream on. Set
+  `sim.localized = false` to rehearse a robot that is not localized (no poses arrive).
+- `hasMap: false` makes `getNavigationMap()` resolve `ok: false`.
+
 ## LiDAR and IMU
 
 Robots advertising `sensor_streams` expose opt-in, rate-limited sensor data:

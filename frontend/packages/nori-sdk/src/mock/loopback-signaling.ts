@@ -51,7 +51,7 @@ export function createLoopbackSignaling(opts?: LoopbackSignalingOptions): {
     ready?: (p: { mac?: string }) => void;
     sdp?: (p: SdpPayload) => void;
     ice?: (p: IcePayload) => void;
-    bye?: () => void;
+    bye?: (session?: string) => void;
   } = {};
 
   // Every delivery is deferred (queued macrotask) so ordering matches a real transport and a
