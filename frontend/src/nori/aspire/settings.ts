@@ -109,7 +109,8 @@ export function iterationSettings(s: AgentSettings): Partial<AgentSettings> {
 }
 
 /** The request fields these settings add to a task. */
-export function taskFields(s: AgentSettings, saved?: HarnessSnapshot, resumeFrom = ""): Pick<StartBody, "budget"> & { constraints: Record<string, unknown> } {
+export function taskFields(s: AgentSettings, localHarness?: HarnessSnapshot, resumeFrom = ""): Pick<StartBody, "budget"> & { constraints: Record<string, unknown> } {
+  const saved = resumeFrom ? undefined : localHarness;
   if (saved && (saved.model !== s.model || s.harness !== (saved.interface === "codex-toolbox-v1" ? "codex" : "authored"))) throw new Error("Choose a harness for this model.");
   if (s.iterateHarness && (s.harness !== "codex" || !Number.isSafeInteger(s.iterationAttempts) || s.iterationAttempts < 1)) {
     throw new Error("Choose a Codex model and a positive whole number of attempts.");

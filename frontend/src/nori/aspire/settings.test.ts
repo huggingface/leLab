@@ -178,3 +178,21 @@ it("keeps the Codex runtime separate from its billable model and preserves the t
     constraints: { model: "gpt-6.2-astra", harness: "codex", primitives: "codex" },
   });
 });
+
+it("uses the hosted harness on resume and only offers a starting toolbox for a fresh iteration", () => {
+  const settings = { ...DEFAULT_SETTINGS, ...iterationSettings(DEFAULT_SETTINGS) };
+  const props = { settings, owner: "user", selected: "older-local-pick", tune: vi.fn(), onSelect: vi.fn() };
+  const fresh = renderToStaticMarkup(createElement(HarnessSettings, props));
+  expect(fresh).toContain("starting harness (optional)");
+  expect(fresh).toContain("Start with an empty toolbox");
+  const resumed = renderToStaticMarkup(createElement(HarnessSettings, { ...props, hostedHarness: true }));
+  expect(resumed).toContain("approved harness and model");
+  expect(resumed).not.toContain("Build a new harness");
+  expect(resumed).not.toContain("starting harness");
+  expect(resumed).not.toContain("Import harness JSON");
+  expect(resumed).toContain("reasoning effort");
+  const id = "a12a20d4-8608-4ee6-94ac-df295615782b/1";
+  const { constraints } = taskFields(settings, { version: 1, revision: 1, model: "different-model", tools: [] }, id);
+  expect(constraints.harness_iteration).toMatchObject({ resume_from: id });
+  expect(constraints).not.toHaveProperty("saved_harness");
+});

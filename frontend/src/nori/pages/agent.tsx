@@ -542,8 +542,31 @@ const Agent = () => {
               {showSettings && (
                 <>
                 <fieldset disabled={active || busy} className="space-y-2 rounded border border-nori-h14131a/12 p-3 text-[11px] text-muted-foreground">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <label className="flex items-center gap-1.5" title="Run fresh Codex attempts on the hosted worker. The evaluator reviews each verdict and updates the toolbox. Sessions last up to 3 hours.">
+                      <input type="checkbox" checked={settings.iterateHarness} onChange={(e) => tune(e.target.checked ? iterationSettings(settings) : { iterateHarness: false })} />
+                      iterate harness
+                    </label>
+                    {settings.iterateHarness && <>
+                      <label className="flex items-center gap-1.5" title="Review the pending attempt first using its original goal, toolbox, model and reset instruction.">Resume pending review
+                        <input value={resumeId} placeholder="Previous task ID (optional)" onChange={(e) => setResumeId(e.target.value)}
+                          className="w-72 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
+                      </label>
+                      <label className="flex items-center gap-1.5">{resumeFrom ? "total attempts including previous" : "attempts"}
+                        <input type="number" min={1} step={1} value={settings.iterationAttempts || ""}
+                          onChange={(e) => tune({ iterationAttempts: Number(e.target.value) })}
+                          className="w-16 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
+                      </label>
+                      <label className="flex items-center gap-1.5">reset between attempts
+                        <input disabled={!!resumeFrom} value={resumeFrom ? "" : settings.resetTask} placeholder={resumeFrom ? "From previous run" : "Optional scene reset instruction"}
+                          onChange={(e) => tune({ resetTask: e.target.value })}
+                          className="w-64 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
+                      </label>
+                    </>}
+                  </div>
                   <HarnessSettings settings={settings} tune={tune} owner={customer?.id}
-                    selected={selectedHarness} onSelect={setSelectedHarness} />
+                    selected={selectedHarness} onSelect={setSelectedHarness}
+                    hostedHarness={!!resumeFrom || (active && record?.constraints?.harness === "codex-iteration-loop")} />
                   <TuneSlider label="robot speed" value={settings.speed} min={SPEED.min} max={SPEED.max}
                     title="How fast the robot moves, as a share of its full rate. A jog covers the same distance at any speed; contact is harder at higher speed."
                     onChange={(v) => tune({ speed: v })} />
@@ -595,26 +618,6 @@ const Agent = () => {
                       <input type="checkbox" checked={settings.showThinking} onChange={(e) => tune({ showThinking: e.target.checked })} />
                       show thinking
                     </label>
-                    <label className="flex items-center gap-1.5" title="Run fresh Codex attempts on the hosted worker. The evaluator reviews each verdict and updates the toolbox. Sessions last up to 3 hours.">
-                      <input type="checkbox" checked={settings.iterateHarness} onChange={(e) => tune(e.target.checked ? iterationSettings(settings) : { iterateHarness: false })} />
-                      iterate harness
-                    </label>
-                    {settings.iterateHarness && <>
-                      <label className="flex items-center gap-1.5" title="Review the pending attempt first using its original goal, toolbox, model and reset instruction.">Resume pending review
-                        <input value={resumeId} placeholder="Previous task ID (optional)" onChange={(e) => setResumeId(e.target.value)}
-                          className="w-72 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
-                      </label>
-                      <label className="flex items-center gap-1.5">{resumeFrom ? "total attempts including previous" : "attempts"}
-                        <input type="number" min={1} step={1} value={settings.iterationAttempts || ""}
-                          onChange={(e) => tune({ iterationAttempts: Number(e.target.value) })}
-                          className="w-16 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
-                      </label>
-                      <label className="flex items-center gap-1.5">reset between attempts
-                        <input disabled={!!resumeFrom} value={resumeFrom ? "" : settings.resetTask} placeholder={resumeFrom ? "From previous run" : "Optional scene reset instruction"}
-                          onChange={(e) => tune({ resetTask: e.target.value })}
-                          className="w-64 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
-                      </label>
-                    </>}
                     <label className="flex items-center gap-1.5" title="After done, keep the robot session and arms (and whatever they hold) this long, so the next instruction carries on in the same task. 0 ends at done.">
                       hold for next
                       <input type="number" min={CONTINUE_S.min} max={CONTINUE_S.max} step={15} disabled={settings.iterateHarness} value={settings.continueS}
