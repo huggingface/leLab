@@ -1722,10 +1722,11 @@ export class RemoteTeleop {
     // Re-sent under the SAME id until its first chunk lands; the robot ignores repeats.
     fetch.retry = setInterval(() => { this.dcSend(frame); }, 750);
     this.armMapIdle(fetch);
-    if (!this.dcSend(frame)) {
-      this.finishMapFetch(fetch, { ok: false, unreachable: true,
-        error: "navigation control channel is not open" });
-    }
+    // Not open yet is not a failure: media connects about a second before the control
+    // channel does, and a page that asks for the map as soon as it is "connected" would
+    // fail every first time. The resend above delivers it once the channel is up; the
+    // idle and total timers still end a fetch on a channel that never opens.
+    this.dcSend(frame);
   }
 
   private armMapIdle(fetch: NonNullable<RemoteTeleop["mapFetch"]>): void {

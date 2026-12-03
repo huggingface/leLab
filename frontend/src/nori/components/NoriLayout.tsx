@@ -72,6 +72,7 @@ const LowBatteryBanner = () => {
 const NAV: { to: string; label: string; mobileOnly?: boolean }[] = [
   { to: "/nori/mobile", label: "Drive", mobileOnly: true },
   { to: "/nori/remote", label: "Remote" },
+  { to: "/nori/map", label: "Map" },
   { to: "/nori/coding", label: "Coding" },
   { to: "/nori/agent", label: "Agent" },
   { to: "/nori/training", label: "Training" },
