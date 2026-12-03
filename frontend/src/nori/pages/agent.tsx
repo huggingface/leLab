@@ -62,7 +62,7 @@ type Row =
 // start_check/started/home/safety/record… — and that is exactly what the logs card shows: how the worker
 // got to the robot (claim → credentials → session → arming → table) and why it did not, when it did not.
 const TRANSCRIPT_TYPES = new Set([
-  "thought", "think", "say", "episode_started", "episode_done", "record_warning", "workspace_helper", "step_start", "step", "frame", "needs_input", "answered", "comment", "instruction_done", "waiting", "continued", "verdict", "advice", "done", "failed", "cancelled",
+  "thought", "think", "say", "episode_started", "episode_done", "record_warning", "workspace_helper", "step_start", "step", "frame", "needs_input", "answered", "comment", "instruction_done", "waiting", "continued", "training_started", "training_reflection", "training_reset", "toolbox_warning", "verdict", "advice", "done", "failed", "cancelled",
 ]);
 
 /** One log line per non-transcript event: `HH:MM:SS type key=value …`, the payload compacted so an unknown
@@ -146,6 +146,16 @@ export function toRows(instruction: string, events: TaskEvent[]): Row[] {
       case "thought": rows.push({ kind: "thought", text: str(e.text, 2000) }); break;
       case "think": rows.push({ kind: "think", text: str(e.text, 4000) }); break;
       case "say": rows.push({ kind: "say", text: str(e.text) }); break;
+      case "training_started":
+        rows.push({ kind: "info", text: `Training attempt ${str(e.index)}` });
+        break;
+      case "training_reflection":
+        rows.push({ kind: "info", text: `Attempt ${str(e.index)} · ${str(e.verdict) || "ungraded"} · ${str(e.seconds)} s · ${str(e.text, 3000)}` });
+        break;
+      case "training_reset":
+        rows.push({ kind: "info", text: `Scene reset ${e.ready ? "confirmed" : "unconfirmed"} · ${str(e.note)}` });
+        break;
+      case "toolbox_warning": rows.push({ kind: "info", text: `Codex toolbox could not be saved: ${str(e.detail)}` }); break;
       case "episode_started":
         rows.push({ kind: "info", text: `recording ${str(e.episode)}` + (Number(e.free_gb) > 0 ? ` · ${Number(e.free_gb).toFixed(1)} GB free on the robot` : "") });
         break;
@@ -382,8 +392,8 @@ const Agent = () => {
     }
     note(`start requested on ${robot}`);
     try {
-      const saved = selectedHarness && customer && settings.harness === "authored"
-        ? listHarnesses(customer.id, settings.model).find((h) => h.id === selectedHarness) : undefined;
+      const saved = selectedHarness && customer && settings.harness !== "nori"
+        ? listHarnesses(customer.id, settings.model, settings.harness).find((h) => h.id === selectedHarness) : undefined;
       if (selectedHarness && !saved) throw new Error("This local harness is unavailable. Choose another harness.");
       const fields = taskFields(settings, saved?.snapshot);
       await yieldRobot();
@@ -393,7 +403,7 @@ const Agent = () => {
         caller: { kind: "lab_agent_page" },
       });
       attach(r.task_id, fields.constraints.operator_presence === true);
-      if (settings.harness === "authored" && customer) {
+      if (settings.harness !== "nori" && customer) {
         try { rememberHarnessTask(customer.id, r.task_id); }
         catch { setError("Local storage is unavailable. Keep this tab open to save the harness when storage is available."); }
       }
@@ -503,13 +513,13 @@ const Agent = () => {
                         onChange={(e) => tune({ tableZ: e.target.value })}
                         className={`w-24 rounded border bg-transparent px-1 py-0.5 ${badTable ? "border-red-500" : "border-nori-h14131a/20"}`} />
                     </label>
-                    <label className="flex items-center gap-1.5" title="The most model calls this task may use before it stops">
-                      model calls
+                    <label className="flex items-center gap-1.5" title="In a training loop, each attempt and scene reset gets a fresh turn limit.">
+                      {settings.trainingLoop ? "model calls per attempt" : "model calls"}
                       <input type="number" min={LLM_CALLS.min} max={LLM_CALLS.max} value={settings.llmCalls}
                         onChange={(e) => tune({ llmCalls: Number(e.target.value) })} className="w-16 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
                     </label>
-                    <label className="flex items-center gap-1.5" title="The longest this task may run before it stops">
-                      time limit (s)
+                    <label className="flex items-center gap-1.5" title="In a training loop, each attempt and scene reset gets a fresh time limit.">
+                      {settings.trainingLoop ? "time per attempt (s)" : "time limit (s)"}
                       <input type="number" min={SECONDS.min} max={SECONDS.max} step={60} value={settings.seconds}
                         onChange={(e) => tune({ seconds: Number(e.target.value) })} className="w-20 rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5" />
                     </label>
@@ -544,9 +554,13 @@ const Agent = () => {
                       <input type="checkbox" checked={settings.showThinking} onChange={(e) => tune({ showThinking: e.target.checked })} />
                       show thinking
                     </label>
+                    <label className="flex items-center gap-1.5" title="After each verdict, review the attempt, reset the scene, and try again with fresh turn and time limits. Stop at any time. Sessions last up to 3 hours.">
+                      <input type="checkbox" checked={settings.trainingLoop} onChange={(e) => tune({ trainingLoop: e.target.checked })} />
+                      training loop
+                    </label>
                     <label className="flex items-center gap-1.5" title="After done, keep the robot session and arms (and whatever they hold) this long, so the next instruction carries on in the same task. 0 ends at done.">
                       hold for next
-                      <input type="number" min={CONTINUE_S.min} max={CONTINUE_S.max} step={15} value={settings.continueS}
+                      <input type="number" min={CONTINUE_S.min} max={CONTINUE_S.max} step={15} disabled={settings.trainingLoop} value={settings.continueS}
                         onChange={(e) => tune({ continueS: Math.max(CONTINUE_S.min, Math.min(CONTINUE_S.max, Number(e.target.value) || 0)) })}
                         className="w-14 rounded border border-nori-h14131a/12 bg-nori-hfffdf7 px-1 py-0.5" aria-label="Seconds to hold for the next instruction" /> s
                     </label>

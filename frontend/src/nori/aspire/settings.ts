@@ -60,6 +60,7 @@ export interface AgentSettings {
   useLearnedEntries: boolean;
   learn: boolean;                // the agent writes its end-of-run report into the robot's memory
   primitives: Primitives;
+  trainingLoop: boolean;
   continueS: number;             // after done, hold the session and arms this long for a follow-up (0 = end at done)
 }
 
@@ -67,7 +68,7 @@ export interface AgentSettings {
 export const DEFAULT_SETTINGS: AgentSettings = {
   model: MODELS[0].id, effort: "medium", modelSpeed: "standard", harness: "nori",
   speed: 0.3, llmCalls: 80, seconds: 900, tableZ: "", depthModel: DEPTH_MODELS[0].id, worldMap: false, showThinking: true,
-  stopOnClose: true, homeFirst: true, allowBase: false, recordEpisode: true, useFacts: true, useLearnedEntries: true, learn: true, primitives: "position", continueS: 0,
+  stopOnClose: true, homeFirst: true, allowBase: false, recordEpisode: true, useFacts: true, useLearnedEntries: true, learn: true, primitives: "position", continueS: 0, trainingLoop: false,
 };
 
 const KEY = "nori_agent_settings";
@@ -101,7 +102,7 @@ export function parseTableZ(text: string): number | null | "invalid" {
 
 /** The request fields these settings add to a task. */
 export function taskFields(s: AgentSettings, saved?: HarnessSnapshot): Pick<StartBody, "budget"> & { constraints: Record<string, unknown> } {
-  if (saved && (s.harness !== "authored" || saved.model !== s.model)) throw new Error("Choose a harness for this model.");
+  if (saved && (saved.model !== s.model || s.harness !== (saved.interface === "codex-toolbox-v1" ? "codex" : "authored"))) throw new Error("Choose a harness for this model.");
   const table = parseTableZ(s.tableZ);
   const depth = s.depthModel === "none"
     ? { depth: "none", world_session: false }
@@ -117,7 +118,7 @@ export function taskFields(s: AgentSettings, saved?: HarnessSnapshot): Pick<Star
       primitives: s.harness === "nori" ? s.primitives : s.harness,
       ...(saved ? { saved_harness: saved } : {}),
       ...(typeof table === "number" ? { table_z: table } : {}),
-      ...(s.continueS > 0 ? { continue_s: clamp(Math.round(s.continueS), CONTINUE_S) } : {}),
+      ...(s.trainingLoop ? { training_loop: true } : s.continueS > 0 ? { continue_s: clamp(Math.round(s.continueS), CONTINUE_S) } : {}),
     },
   };
 }

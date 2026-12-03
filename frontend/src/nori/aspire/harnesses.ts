@@ -3,7 +3,7 @@ import { TERMINAL, type TaskRecord } from "./api";
 // Each task owns a local copy. Editing a reloaded harness in another task preserves the original.
 export interface HarnessSnapshot {
   version: 1;
-  interface?: "robot-sdk-v1" | "nori-primitives-v1";
+  interface?: "robot-sdk-v1" | "nori-primitives-v1" | "codex-toolbox-v1";
   model: string;
   revision: number;
   tools: { name: string; description: string; source: string }[];
@@ -27,7 +27,7 @@ function parse(value: string | null, model: string): SavedHarness | null {
     const entry = JSON.parse(value);
     const s = entry?.snapshot;
     if (typeof entry.id === "string" && typeof entry.label === "string" && s?.version === 1 && s.model === model
-      && Number.isInteger(s.revision) && Array.isArray(s.tools) && s.tools.length
+      && Number.isInteger(s.revision) && Array.isArray(s.tools) && (s.tools.length > 0 || s.interface === "codex-toolbox-v1")
       && s.tools.every((t: HarnessSnapshot["tools"][number]) =>
         t && typeof t.name === "string" && typeof t.description === "string" && typeof t.source === "string")) return entry;
   } catch { /* ignore an unreadable entry */ }
@@ -42,13 +42,13 @@ export function saveHarness(owner: string, id: string, label: string, snapshot: 
   window.dispatchEvent(new Event(HARNESSES_CHANGED));
 }
 
-export function listHarnesses(owner: string, model: string): SavedHarness[] {
+export function listHarnesses(owner: string, model: string, harness: "authored" | "codex" = "authored"): SavedHarness[] {
   const group = prefix(owner, model);
   const entries: SavedHarness[] = [];
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith(group)) continue;
     const entry = parse(localStorage.getItem(key), model);
-    if (entry) entries.push(entry);
+    if (entry && entry.snapshot.tools.length > 0 && (entry.snapshot.interface === "codex-toolbox-v1") === (harness === "codex")) entries.push(entry);
   }
   return entries.sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 }

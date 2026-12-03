@@ -22,7 +22,7 @@ export function HarnessSettings({ settings, tune, owner, selected, onSelect }: P
   useEffect(() => {
     function refresh() {
       try {
-        setSaved(owner ? listHarnesses(owner, settings.model) : []);
+        setSaved(owner && settings.harness !== "nori" ? listHarnesses(owner, settings.model, settings.harness) : []);
         setStorageError(false);
       } catch {
         setSaved([]);
@@ -36,7 +36,7 @@ export function HarnessSettings({ settings, tune, owner, selected, onSelect }: P
       window.removeEventListener(HARNESSES_CHANGED, refresh);
       window.removeEventListener("storage", refresh);
     };
-  }, [owner, settings.model]);
+  }, [owner, settings.model, settings.harness]);
 
   function chooseModel(model: AgentSettings["model"], codex = false) {
     onSelect("");
@@ -88,20 +88,20 @@ export function HarnessSettings({ settings, tune, owner, selected, onSelect }: P
             {PRIMITIVES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
           </select>
         </label>
-      ) : settings.harness === "authored" && (
+      ) : (
         <label className={labelStyle}>local harness
           <select className={selectStyle} value={selected} onChange={(e) => onSelect(e.target.value)}>
             <option value="">Build a new harness</option>
             {saved.map((h) => (
               <option key={h.id} value={h.id}>
                 {h.label.slice(0, 55)} · {h.id.slice(0, 8)} · {h.snapshot.tools.length} tools
-                {h.snapshot.interface === "robot-sdk-v1" ? " · robot SDK" : " · legacy primitives"}
+                {h.snapshot.interface === "codex-toolbox-v1" ? " · Codex modules" : h.snapshot.interface === "robot-sdk-v1" ? " · robot SDK" : " · legacy primitives"}
               </option>
             ))}
           </select>
         </label>
       )}
-      {settings.harness === "authored" && storageError && <span role="alert">Local harness storage is unavailable.</span>}
+      {settings.harness !== "nori" && storageError && <span role="alert">Local harness storage is unavailable.</span>}
     </div>
   );
 }

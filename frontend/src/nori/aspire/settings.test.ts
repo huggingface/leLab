@@ -60,6 +60,10 @@ describe("agent settings", () => {
   it("sends a table height only when one was typed", () => {
     expect(taskFields({ ...DEFAULT_SETTINGS, tableZ: "0.76" }).constraints.table_z).toBe(0.76);
     expect(taskFields(DEFAULT_SETTINGS).constraints).not.toHaveProperty("table_z");
+    const training = taskFields({ ...DEFAULT_SETTINGS, trainingLoop: true, continueS: 90 });
+    expect(training.constraints.training_loop).toBe(true);
+    expect(training.constraints).not.toHaveProperty("continue_s");
+    expect(training.budget).toEqual(taskFields(DEFAULT_SETTINGS).budget);
     expect(taskFields(DEFAULT_SETTINGS).constraints).not.toHaveProperty("continue_s");     // off unless asked
     expect(taskFields({ ...DEFAULT_SETTINGS, continueS: 90 }).constraints.continue_s).toBe(90);
     expect(taskFields({ ...DEFAULT_SETTINGS, continueS: 999 }).constraints.continue_s).toBe(300);
@@ -102,6 +106,11 @@ describe("model-built harnesses", () => {
       saveHarness("alice", "first", "Pick", saved);
       saveHarness("alice", "second", "Place", { ...saved, interface: "robot-sdk-v1" });
       saveHarness("alice", "first", "Pick", { ...saved, revision: 1 });
+      const codex = { ...saved, interface: "codex-toolbox-v1" } as const;
+      saveHarness("alice", "third", "Codex run", codex);
+      expect(listHarnesses("alice", settings.model, "codex").map(h => h.id)).toEqual(["third"]);
+      expect(taskFields({ ...settings, harness: "codex" }, codex).constraints.saved_harness).toEqual(codex);
+      expect(() => taskFields(settings, codex)).toThrow();
       const all = listHarnesses("alice", settings.model);
       expect(all.map((h) => h.id)).toEqual(["first", "second"]);
       expect(taskFields(settings, all[1].snapshot).constraints.saved_harness).toMatchObject({ interface: "robot-sdk-v1" });
