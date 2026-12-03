@@ -8,7 +8,7 @@ describe("agent settings", () => {
   it("sends the tunables as constraints and a budget a pick can finish in", () => {
     const f = taskFields(DEFAULT_SETTINGS);
     expect(f.budget).toEqual({ seconds: 900, llm_calls: 80 });
-    expect(f.constraints).toEqual({ model: "claude-opus-5-5", reasoning_effort: "medium", model_speed: "standard", harness: "nori", operator_presence: true, home: true, allow_base: false, record_episode: true, use_learned_entries: true, learn: true, speed_factor: 0.3, depth_model: "unidepth_v2_vits", world_session: false, show_thinking: true, primitives: "position" });
+    expect(f.constraints).toEqual({ model: "claude-opus-5-5", reasoning_effort: "medium", model_speed: "standard", harness: "nori", operator_presence: true, home: true, allow_base: false, record_episode: true, use_facts: true, use_learned_entries: true, learn: true, speed_factor: 0.3, depth_model: "unidepth_v2_vits", world_session: false, show_thinking: true, primitives: "position" });
   });
   it("keeps referencing previous entries independent of writing new ones", () => {
     vi.stubGlobal("localStorage", { getItem: () => JSON.stringify({ learn: false }) });
@@ -17,6 +17,18 @@ describe("agent settings", () => {
       expect(taskFields({ ...DEFAULT_SETTINGS, useLearnedEntries: false }).constraints)
         .toMatchObject({ use_learned_entries: false, learn: true });
     } finally { vi.unstubAllGlobals(); }
+  });
+  it("inherits the old memory preference until facts are set independently", () => {
+    for (const [saved, expected] of [
+      [{ useLearnedEntries: false }, false],
+      [{ useLearnedEntries: false, useFacts: true }, true],
+      [{ useLearnedEntries: true, useFacts: false }, false],
+    ] as const) {
+      vi.stubGlobal("localStorage", { getItem: () => JSON.stringify(saved) });
+      try {
+        expect(taskFields(loadSettings()).constraints).toMatchObject({ use_facts: expected, use_learned_entries: saved.useLearnedEntries });
+      } finally { vi.unstubAllGlobals(); }
+    }
   });
   it("disables the voxel map for RGB-only tasks and preserves the saved map preference", () => {
     const settings = { ...DEFAULT_SETTINGS, worldMap: true };
