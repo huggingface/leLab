@@ -25,18 +25,23 @@ describe("toRows", () => {
     expect(rows[2]).toMatchObject({ text: "homed the left arm to the high-side pose (12.5 s)" });
   });
 
-  it("shows workspace definitions and calls in order with the underlying robot operation", () => {
-    const helper = { name: "look", file: "/work/helpers.py", line: 3 };
+  it("shows saved tool changes and function calls, omitting definitions executed during import", () => {
+    const helper = { name: "look", file: "/work/toolbox/camera.py", line: 3 };
     const rows = toRows("inspect", [
       ev(0, "workspace_helper", { ...helper, kind: "defined", source: "def look(side): ..." }),
       ev(1, "workspace_helper", { ...helper, kind: "called", arguments: { side: "left" } }),
       ev(2, "step_start", { tool: "read_joints" }),
       ev(3, "step", { tool: "read_joints", status: "ok" }),
+      ev(4, "toolbox_saved", { created: ["recording"], updated: ["camera"] }),
+      ev(5, "workspace_helper", { kind: "defined", name: "get_version", file: "<string>", line: 5 }),
+      ev(6, "workspace_helper", { kind: "called", name: "get_version", file: "<string>", line: 5 }),
     ]);
     expect(rows.slice(1)).toMatchObject([
-      { tool: "define_helper", result: "def look(side): ..." },
-      { tool: "call_helper", args: { arguments: { side: "left" } } },
+      { kind: "call", tool: "Called camera.look", args: { side: "left" }, result: "/work/toolbox/camera.py:3" },
       { tool: "read_joints", pending: false },
+      { kind: "info", text: "Created tool recording.py" },
+      { kind: "info", text: "Updated tool camera.py" },
+      { kind: "call", tool: "Called get_version", result: "<string>:5" },
     ]);
   });
 

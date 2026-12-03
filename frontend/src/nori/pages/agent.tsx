@@ -62,7 +62,7 @@ type Row =
 // start_check/started/home/safety/record… — and that is exactly what the logs card shows: how the worker
 // got to the robot (claim → credentials → session → arming → table) and why it did not, when it did not.
 const TRANSCRIPT_TYPES = new Set([
-  "thought", "think", "say", "episode_started", "episode_done", "record_warning", "workspace_helper", "step_start", "step", "frame", "needs_input", "answered", "comment", "instruction_done", "waiting", "continued", "training_started", "training_reflection", "training_reset", "toolbox_warning", "verdict", "advice", "done", "failed", "cancelled",
+  "thought", "think", "say", "episode_started", "episode_done", "record_warning", "workspace_helper", "step_start", "step", "frame", "needs_input", "answered", "comment", "instruction_done", "waiting", "continued", "training_started", "training_reflection", "training_reset", "toolbox_warning", "toolbox_saved", "verdict", "advice", "done", "failed", "cancelled",
 ]);
 
 /** One log line per non-transcript event: `HH:MM:SS type key=value …`, the payload compacted so an unknown
@@ -156,6 +156,13 @@ export function toRows(instruction: string, events: TaskEvent[]): Row[] {
         rows.push({ kind: "info", text: `Scene reset ${e.ready ? "confirmed" : "unconfirmed"} · ${str(e.note)}` });
         break;
       case "toolbox_warning": rows.push({ kind: "info", text: `Codex toolbox could not be saved: ${str(e.detail)}` }); break;
+      case "toolbox_saved":
+        for (const [names, label] of [[e.created, "Created"], [e.updated, "Updated"]] as const) {
+          if (Array.isArray(names)) {
+            for (const name of names) rows.push({ kind: "info", text: `${label} tool ${str(name)}.py` });
+          }
+        }
+        break;
       case "episode_started":
         rows.push({ kind: "info", text: `recording ${str(e.episode)}` + (Number(e.free_gb) > 0 ? ` · ${Number(e.free_gb).toFixed(1)} GB free on the robot` : "") });
         break;
@@ -190,10 +197,12 @@ export function toRows(instruction: string, events: TaskEvent[]): Row[] {
       case "workspace_helper": {
         if (e.kind === "limit") {
           rows.push({ kind: "info", text: "Workspace helper trace limit reached (500 events)." });
-        } else {
-          rows.push({ kind: "call", tool: e.kind === "defined" ? "define_helper" : "call_helper",
-            args: { name: str(e.name), ...(e.kind === "called" ? { arguments: e.arguments } : {}), location: `${str(e.file)}:${e.line}` },
-            pending: false, status: "ok", result: str(e.source ?? "", 3000) });
+        } else if (e.kind === "called") {
+          const file = str(e.file);
+          const module = /^\/work\/toolbox\/(\w+)\.py$/.exec(file)?.[1];
+          const name = module ? `${module}.${str(e.name)}` : str(e.name);
+          rows.push({ kind: "call", tool: `Called ${name}`, args: (e.arguments as Record<string, unknown>) ?? {},
+            pending: false, status: "ok", result: `${file}:${str(e.line)}` });
         }
         break;
       }
