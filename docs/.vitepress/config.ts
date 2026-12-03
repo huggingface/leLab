@@ -7,6 +7,71 @@ import { defineConfig } from "vitepress";
 // release, so they are never bundled — the app links out to this site instead
 // (see `frontend/src/lib/docs.ts`).
 
+function guideSidebar() {
+  return [
+    {
+      // Applies to either robot, so it sits above the per-model sections.
+      text: "Start here",
+      items: [
+        { text: "What is Nori?", link: "/guide/" },
+        { text: "Install the desktop app", link: "/guide/install" },
+      ],
+    },
+    {
+      // The header itself opens the A3 overview page.
+      text: "Nori A3",
+      link: "/a3/",
+      items: [
+        { text: "Getting started", link: "/a3/getting-started" },
+        { text: "Hardware specs", link: "/guide/a3" },
+        {
+          text: "Software specs",
+          link: "/a3/packages/",
+          collapsed: true,
+          items: [
+            { text: "System", link: "/a3/packages/system-and-bringup" },
+            { text: "Motion", link: "/a3/packages/motion-and-control" },
+            { text: "Navigation", link: "/a3/packages/navigation-and-mapping" },
+            { text: "Sensors", link: "/a3/packages/sensors" },
+            { text: "Interaction", link: "/a3/packages/interaction-and-connectivity" },
+            { text: "Data and learning", link: "/a3/packages/data-and-learning" },
+            { text: "Developer tools", link: "/a3/packages/developer-tools" },
+          ],
+        },
+        { text: "Developer mode", link: "/a3/developer-mode" },
+        { text: "Troubleshooting", link: "/guide/broken" },
+      ],
+    },
+    {
+      // The header itself opens the app overview page.
+      text: "Nori Lab App",
+      link: "/guide/app",
+      items: [
+        { text: "Teleoperation", link: "/guide/remote" },
+        { text: "Agent", link: "/guide/agent" },
+        { text: "Coding", link: "/guide/coding" },
+        { text: "Recording data", link: "/guide/video" },
+        { text: "Training", link: "/guide/training" },
+        { text: "Audio and calls", link: "/guide/audio" },
+      ],
+    },
+    {
+      // Legacy hardware, one page; the old L2 URLs redirect here (see vercel.json).
+      text: "Nori L2",
+      collapsed: true,
+      items: [{ text: "L2 hardware setup", link: "/guide/l2" }],
+    },
+    {
+      text: "Reference",
+      items: [
+        { text: "Safety states", link: "/guide/safety-states" },
+        { text: "Getting help", link: "/guide/getting-help" },
+        { text: "Licenses & attribution", link: "/licenses" },
+      ],
+    },
+  ];
+}
+
 export default defineConfig({
   title: "Nori Docs",
   // Model scope is stated in the meta description on purpose. This is the line search engines
@@ -34,7 +99,8 @@ export default defineConfig({
     logo: "/nori-logo.png",
 
     nav: [
-      { text: "Guide", link: "/guide/", activeMatch: "/guide/" },
+      // The A3 pages live in the guide's sidebar, so Guide stays highlighted on them too.
+      { text: "Guide", link: "/guide/", activeMatch: "^/(guide|a3)/" },
       { text: "SDK", link: "/sdk/", activeMatch: "/sdk/" },
       {
         text: "Source",
@@ -47,55 +113,15 @@ export default defineConfig({
       },
     ],
 
+    // One sidebar for the whole guide, served on both /guide/ and /a3/ so a reader never loses
+    // the A3 section when they follow a link into a shared page (or the other way round).
+    // Organised by robot: the A3 is the large first section with its own setup and fixes, the
+    // app pages apply to either model, and the L2 keeps its single legacy page. Pages keep their
+    // existing URLs -- the desktop app links straight to /guide/* (frontend/src/lib/docs.ts) --
+    // so this is a reorganisation of the table of contents only.
     sidebar: {
-      // One page per topic: each page carries its own setup AND its own fixes, so there is no
-      // separate Troubleshooting tree to bounce between. `/guide/broken` is the symptom-first
-      // way in for someone who doesn't yet know which topic they're in.
-      "/guide/": [
-        {
-          text: "Getting started",
-          items: [
-            { text: "What is Nori?", link: "/guide/" },
-            { text: "Install the desktop app", link: "/guide/install" },
-            { text: "Your first session", link: "/guide/first-session" },
-            { text: "Something's broken", link: "/guide/broken" },
-            // Sits in the first group, not buried under hardware: an A3 owner needs to know
-            // which pages aren't theirs before they start following any of them.
-            { text: "Nori A3", link: "/guide/a3" },
-          ],
-        },
-        {
-          text: "Using the app",
-          items: [
-            {
-              text: "Remote teleoperation",
-              link: "/guide/remote",
-              collapsed: false,
-              items: [{ text: "VR", link: "/guide/vr" }],
-            },
-            { text: "Video and recording", link: "/guide/video" },
-            { text: "Training", link: "/guide/training" },
-            { text: "Audio and calls", link: "/guide/audio" },
-          ],
-        },
-        {
-          // Legacy hardware, collapsed to a single page and moved out of the main flow to make
-          // room for A3 pages. Kept whole rather than trimmed: the handful of L2 customers still
-          // depend on it, and the old URLs redirect here (see vercel.json).
-          text: "Nori L2",
-          items: [{ text: "L2 hardware setup", link: "/guide/l2" }],
-        },
-        {
-          text: "Reference",
-          items: [
-            { text: "Safety states", link: "/guide/safety-states" },
-            { text: "Developer posture", link: "/guide/dev-posture" },
-            { text: "Getting help", link: "/guide/getting-help" },
-            { text: "Licenses & attribution", link: "/licenses" },
-          ],
-        },
-      ],
-
+      "/guide/": guideSidebar(),
+      "/a3/": guideSidebar(),
       "/sdk/": [
         {
           text: "@nori/sdk",

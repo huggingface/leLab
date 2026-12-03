@@ -43,6 +43,6 @@ See `DEFAULT_BINDINGS` for the full map.
 :::
 -->
 
-Using Nori's hosted VR page instead of building your own: [Guide: VR](/guide/vr).
+Using Nori's hosted VR page instead of building your own: [Guide: VR](/guide/remote#vr).
 
-Headset problems: [VR troubleshooting](/guide/vr#when-it-goes-wrong).
+Headset problems: [VR troubleshooting](/guide/remote#vr-trouble).

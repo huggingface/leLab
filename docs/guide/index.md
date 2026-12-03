@@ -22,17 +22,17 @@ SDK safe to experiment with. See [the safety contract](/sdk/safety).
 
 **I want to drive my Nori asap:**
 [ Install the desktop app](/guide/install) → [set up leader arms](/guide/l2#leader-arms) →
-[first session](/guide/first-session). The leader-arm step is L2-only; on an A3, see
+[get started](/a3/getting-started). The leader-arm step is L2-only; on an A3, see
 [Nori A3](/guide/a3).
 
 **I want to build software for my robot:**
 [ SDK quick start](/sdk/quickstart). You don't need the desktop app for this.
 
 **I want to drive using my headset:**
-[ VR](/guide/vr). The VR page is hosted — no install needed, but the robot must already be paired.
+[ VR](/guide/remote#vr). The VR page is hosted — no install needed, but the robot must already be paired.
 
 **Something is broken right now:**
-[ Something's broken](/guide/broken) — find your symptom, jump to the fix.
+[ Troubleshooting](/guide/broken) — find your symptom, jump to the fix.
 
 ## What's in the box (Nori L2)
 

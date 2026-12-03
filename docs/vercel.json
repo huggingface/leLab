@@ -13,11 +13,15 @@
 
     { "source": "/guide/power", "destination": "/guide/l2" },
     { "source": "/guide/leader-arms", "destination": "/guide/l2#leader-arms" },
-    { "source": "/guide/cameras", "destination": "/guide/video" },
-    { "source": "/troubleshooting/vr", "destination": "/guide/vr#when-it-goes-wrong" },
+    { "source": "/guide/cameras", "destination": "/a3/packages/sensors#nori_cameras" },
+    { "source": "/troubleshooting/vr", "destination": "/guide/remote#vr-trouble" },
     { "source": "/troubleshooting/audio", "destination": "/guide/audio" },
     { "source": "/troubleshooting/safety-states", "destination": "/guide/safety-states" },
     { "source": "/troubleshooting/getting-help", "destination": "/guide/getting-help" },
-    { "source": "/troubleshooting/:path*", "destination": "/guide/broken" }
+    { "source": "/troubleshooting/:path*", "destination": "/guide/broken" },
+
+    { "source": "/guide/dev-posture", "destination": "/a3/developer-mode" },
+    { "source": "/guide/first-session", "destination": "/a3/getting-started" },
+    { "source": "/guide/vr", "destination": "/guide/remote#vr" }
   ]
 }

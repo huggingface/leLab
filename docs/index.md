@@ -11,12 +11,12 @@ hero:
   actions:
     - theme: brand
       text: Get started
-      link: /guide/
+      link: /a3/getting-started
     - theme: alt
       text: SDK reference
       link: /sdk/
     - theme: alt
-      text: Something is broken
+      text: Troubleshooting
       link: /guide/broken
 
 features:
@@ -28,7 +28,7 @@ features:
     details: Connect to a robot over WebRTC, stream video and telemetry, and drive it from the browser in ~20 lines. The robot defends itself.
     link: /sdk/
     linkText: Read the SDK docs
-  - title: Something's broken
+  - title: Troubleshooting
     details: Connection stuck at "connecting", no video, an arm the app can't see, a robot that browns out. Find your symptom, go straight to the fix.
     link: /guide/broken
     linkText: Fix it
@@ -37,9 +37,9 @@ features:
 ## New here?
 
 - **You have a robot and want to drive it.** → [Install the desktop app](/guide/install), then
-  [run your first session](/guide/first-session).
+  [get started](/a3/getting-started).
 - **You're writing software against a robot.** → [SDK quick start](/sdk/quickstart). Read
   [the safety contract](/sdk/safety) before you ship anything that moves an arm.
-- **Something is broken right now.** → [Something's broken](/guide/broken).
+- **Something is broken right now.** → [Troubleshooting](/guide/broken).
 
 If a page contradicts what your robot actually does, [tell us](/guide/getting-help).

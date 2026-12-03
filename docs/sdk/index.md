@@ -36,7 +36,7 @@ yet. The wire dialect both implement is specified in
 plus validated fixtures for every message.
 
 Need lower-level than an operator SDK — your own control loops on the robot itself, nothing
-through Nori's cloud? That's the planned [developer posture](/guide/dev-posture).
+through Nori's cloud? That's the planned [developer mode](/a3/developer-mode).
 
 ## Where to start
 
