@@ -167,6 +167,47 @@ Any of these can resolve with `unreachable: true`, meaning the client never got 
 robot's state is **unknown** — not that it stopped. A `navigateToWaypoint()` that resolves
 unreachable may still be driving. Branch on `unreachable` before reading `state` or `active`.
 
+## The map, places by pose, and driving to a point
+
+Robots advertising `navigation_map` share their saved map and every waypoint's pose, and
+accept waypoint edits by pose. Robots advertising `navigation_goal_pose` also drive to a
+point on the map.
+
+```ts
+const status = await teleop.getNavigationStatus();
+const { map } = await teleop.getNavigationMap({ mapSha256: status.mapSha256 });
+if (!map) throw new Error("no map");
+const image = new Blob([map.png], { type: "image/png" });   // draw it with <img> or a canvas
+
+// A click at canvas pixel (px, py) on the unscaled image:
+const { x, y } = pixelToMap(map, px, py);
+const started = await teleop.navigateToPose({ x, y }, map.mapSha256);   // MOVES THE ROBOT
+if (!started.ok || !started.goalId) throw new Error(started.error);
+await teleop.awaitNavigation(started.goalId);
+```
+
+Poses are metres and radians in the saved map's frame: x to the right and y up on the
+image, yaw counter-clockwise from +x. `mapToPixel()` and `pixelToMap()` convert to and from
+image pixels (row 0 is the top). The image has three values: `MAP_OCCUPIED` (0),
+`MAP_FREE` (255) and `MAP_UNKNOWN` (128).
+
+- **Places:** `listWaypoints()` now returns `x`, `y`, `yaw`, `source` and `verified` for
+  each. `rememberWaypointAt(name, pose, mapSha256)`, `moveWaypoint(...)` and
+  `renameWaypoint(...)` edit them; `moveWaypoint`, `renameWaypoint` and `deleteWaypoint`
+  take `expectedSavedAtUnix` so an edit from a stale view is refused.
+- **The robot checks every pose against its map.** It keeps it, moves it up to 0.30 m to
+  stay clear of obstacles, or refuses it. A moved pose still resolves `ok: true`; the reply
+  carries the pose it used (`waypoint` or `goalPose`) and an `error` starting `adjusted: `.
+- **`mapSha256` is the map the pose was placed on.** If the robot has since switched maps
+  it refuses; fetch the map again. Every `NavigationStatus` carries the active fingerprint.
+- **`navigateToPose()` is a trip like any other.** Without `yaw` the robot ends facing the
+  way it travelled. Calling it (or `navigateToWaypoint()`) again while your own trip is
+  running replaces that trip: the old goal ends `canceled` with `error: "replaced by a new
+  goal"`. Other sessions are still refused while a trip runs.
+- **Where the robot is:** `configureSensorStreams({ poseHz: 2 })` turns on `onMapPose`
+  (up to 5 Hz). Frames arrive only while the robot is localized on its saved map, so
+  silence means "not localized now"; check `mapSha256` before drawing a pose on a map.
+
 ## LiDAR and IMU
 
 Robots advertising `sensor_streams` expose opt-in, rate-limited sensor data:

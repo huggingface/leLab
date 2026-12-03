@@ -19,6 +19,7 @@ import { AudioLatencyProbe, audioLatencyEnabled } from "./audioLatency";
 import { VideoQualityLoop, type VideoNetState } from "./videoQuality";
 import { NORI_PROTOCOL_VERSION } from "./version";
 import { liftJogKey, liftAxes } from "./rail";
+import { MapChunkAssembler, type MapPoint, type NavigationMap } from "./navigation-map";
 
 export type ControlMode = "cylindrical" | "joint";
 export type ArmSide = "left" | "right";
@@ -552,13 +553,43 @@ export interface RecordState {
 // lifecycle state must survive as itself. Ask TERMINAL_NAVIGATION_STATES whether a goal is
 // over — never compare for equality against the names you know.
 export type NavigationState =
-  | "idle" | "starting" | "navigating" | "canceling"
+  | "idle" | "preparing" | "starting" | "navigating" | "canceling"
   | "succeeded" | "canceled" | "aborted" | "failed" | "unavailable"
   | (string & {});
 
 export interface WaypointSummary {
   name: string;
   savedAtUnix: number;
+  /**
+   * Pose on the saved map (metres, radians; see navigation-map.ts). Present on robots
+   * that advertise `navigation_map`.
+   */
+  x?: number;
+  y?: number;
+  yaw?: number;
+  /**
+   * How the pose was captured: "driven" (the robot stood there), "exploration"
+   * (labelled while mapping) or "placed" (set on the map by a client).
+   */
+  source?: "driven" | "exploration" | "placed" | (string & {});
+  /** True once the robot has reached this waypoint on the saved map. */
+  verified?: boolean;
+}
+
+/** The outcome of getNavigationMap(). */
+export interface NavigationMapResult {
+  ok: boolean;
+  map?: NavigationMap;
+  error?: string;
+  /** Set when the robot's reply never arrived (see NavigationStatus.unreachable). */
+  unreachable?: boolean;
+}
+
+/** The robot's pose on its saved map (a `map_pose` frame; enable with poseHz). */
+export interface MapPose extends MapPoint {
+  stamp: RosStamp;
+  /** The map this pose is on. Draw it only on the map with the same fingerprint. */
+  mapSha256: string;
 }
 
 /** Self-contained named-navigation reply or lifecycle snapshot. */
@@ -578,6 +609,18 @@ export interface NavigationStatus {
   replaced?: boolean;
   deleted?: boolean;
   waypoints?: WaypointSummary[];
+  /**
+   * The waypoint as the robot stored it, on the reply to rememberWaypointAt(),
+   * moveWaypoint() and renameWaypoint(). Its pose can differ slightly from the one
+   * requested when the robot moved it clear of an obstacle; `error` then starts
+   * with "adjusted: " while `ok` stays true.
+   */
+  waypoint?: WaypointSummary;
+  /**
+   * Where the current or last trip is headed on the saved map, after the robot
+   * placed it. For a trip to a point `name` is absent.
+   */
+  goalPose?: MapPoint;
   /**
    * Set ONLY on a status this client synthesized because the robot's reply never
    * arrived (reply timeout, closed control channel, or session teardown). The
@@ -605,6 +648,11 @@ export interface SensorStreamConfig {
   imuHz?: number;
   /** Maximum ranges per LiDAR frame; the robot uniformly samples if needed. */
   lidarMaxPoints?: number;
+  /**
+   * Maximum map-pose frames/s (0..5); zero disables them. Needs the `navigation_map`
+   * capability. Frames arrive only while the robot is localized on its saved map.
+   */
+  poseHz?: number;
 }
 
 export interface SensorStreamStatus {
@@ -615,6 +663,13 @@ export interface SensorStreamStatus {
   lidarMaxPoints: number;
   lidarAvailable: boolean;
   imuAvailable: boolean;
+  /** Present on robots that advertise `navigation_map`. */
+  poseHz?: number;
+  /**
+   * True when a pose arrived from the robot's navigation in the last two seconds.
+   * Always false while poseHz is 0.
+   */
+  poseAvailable?: boolean;
   error?: string;
   /**
    * Set ONLY on a status this client synthesized because the robot's reply never
@@ -751,6 +806,11 @@ export interface RemoteTeleopOptions {
   onLidarScan?: (scan: LidarScan) => void;
   /** Rate-limited `/imu/data` samples; enabled with configureSensorStreams(). */
   onImu?: (sample: ImuSample) => void;
+  /**
+   * The robot's pose on its saved map; enabled with configureSensorStreams({poseHz}).
+   * Silence means the robot is not localized on that map right now.
+   */
+  onMapPose?: (pose: MapPose) => void;
 }
 
 // Two schemes; 'm' toggles. Default = CYLINDRICAL (the rpi4 feel).
@@ -1083,6 +1143,15 @@ export class RemoteTeleop {
     resolve: (s: NavigationStatus) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
+  private mapWaiters = new Map<string, {
+    resolve: (r: NavigationMapResult) => void;
+    assembler: MapChunkAssembler;
+    retry: ReturnType<typeof setInterval> | null;
+    idle: ReturnType<typeof setTimeout>;
+    restart: () => void;
+  }>();
+  private mapCache: NavigationMap | null = null;
+  private mapPoseStat: MapPose | null = null;
   private sensorStat: SensorStreamStatus | null = null;
   private lidarStat: LidarScan | null = null;
   private imuStat: ImuSample | null = null;
@@ -1388,6 +1457,8 @@ export class RemoteTeleop {
       lidarMaxPoints: last?.lidarMaxPoints ?? 360,
       lidarAvailable: last?.lidarAvailable ?? false,
       imuAvailable: last?.imuAvailable ?? false,
+      ...(last?.poseHz !== undefined ? { poseHz: last.poseHz } : {}),
+      ...(last?.poseAvailable !== undefined ? { poseAvailable: last.poseAvailable } : {}),
       unreachable: true,
       error,
     };
@@ -1395,13 +1466,19 @@ export class RemoteTeleop {
 
   private navigationRequest(
     action: "list_waypoints" | "remember_waypoint" | "delete_waypoint"
-      | "start" | "cancel" | "status",
-    fields: { name?: string; goal_id?: string } = {},
+      | "start" | "cancel" | "status"
+      | "remember_waypoint_at" | "move_waypoint" | "rename_waypoint" | "start_pose",
+    fields: {
+      name?: string; goal_id?: string; new_name?: string; x?: number; y?: number;
+      yaw?: number; map_sha256?: string; expected_saved_at_unix?: number;
+    } = {},
     timeoutMs = 5000,
+    capability: "named_navigation" | "navigation_map" | "navigation_goal_pose"
+      = "named_navigation",
   ): Promise<NavigationStatus> {
-    if (supportsCapability(this.ackInfo, "named_navigation") === false) {
+    if (supportsCapability(this.ackInfo, capability) === false) {
       return Promise.reject(new Error(
-        "this robot does not advertise the named_navigation capability"));
+        `this robot does not advertise the ${capability} capability`));
     }
     const requestId = this.requestUuid();
     return new Promise<NavigationStatus>((resolve) => {
@@ -1445,14 +1522,161 @@ export class RemoteTeleop {
     return this.navigationRequest("remember_waypoint", { name }, opts?.timeoutMs);
   }
 
-  deleteWaypoint(name: string, opts?: { timeoutMs?: number }): Promise<NavigationStatus> {
-    return this.navigationRequest("delete_waypoint", { name }, opts?.timeoutMs);
+  /**
+   * `expectedSavedAtUnix`: the savedAtUnix you last saw for this waypoint. The robot
+   * then refuses the delete if someone changed the waypoint since.
+   */
+  deleteWaypoint(
+    name: string,
+    opts?: { timeoutMs?: number; expectedSavedAtUnix?: number },
+  ): Promise<NavigationStatus> {
+    return this.navigationRequest("delete_waypoint", {
+      name,
+      ...(opts?.expectedSavedAtUnix !== undefined
+        ? { expected_saved_at_unix: opts.expectedSavedAtUnix } : {}),
+    }, opts?.timeoutMs);
   }
 
   navigateToWaypoint(name: string, opts?: { timeoutMs?: number }): Promise<NavigationStatus> {
     return this.navigationRequest(
       "start", { name, goal_id: this.requestUuid() }, opts?.timeoutMs);
   }
+
+  // ---- the saved map, waypoints by pose and trips to a point ---------------------------
+  //
+  // Capability `navigation_map` (the map, waypoint poses and edits) and
+  // `navigation_goal_pose` (navigateToPose). Poses are metres and radians in the saved
+  // map's frame. The robot validates every pose against its map: it keeps it, moves it a
+  // short distance to keep clear of obstacles (the reply carries the pose it used and
+  // an `error` starting "adjusted: " with ok still true), or refuses it. `mapSha256` is
+  // the fingerprint of the map the pose was placed on; the robot refuses it once that is
+  // no longer its active map, so fetch the map again and re-place.
+
+  private static finitePose(pose: { x: number; y: number; yaw?: number }): string | null {
+    if (!Number.isFinite(pose.x) || !Number.isFinite(pose.y)) return "x and y must be finite";
+    if (pose.yaw !== undefined && !Number.isFinite(pose.yaw)) return "yaw must be finite";
+    return null;
+  }
+
+  /** Save a waypoint at a pose on the map (not where the robot stands). */
+  rememberWaypointAt(
+    name: string, pose: MapPoint, mapSha256: string, opts?: { timeoutMs?: number },
+  ): Promise<NavigationStatus> {
+    const bad = RemoteTeleop.finitePose(pose);
+    if (bad) return Promise.reject(new Error(`rememberWaypointAt: ${bad}`));
+    return this.navigationRequest("remember_waypoint_at", {
+      name, x: pose.x, y: pose.y, yaw: pose.yaw, map_sha256: mapSha256,
+    }, opts?.timeoutMs, "navigation_map");
+  }
+
+  /** Move a waypoint. It becomes "placed" and unverified until the robot reaches it. */
+  moveWaypoint(
+    name: string, pose: MapPoint, mapSha256: string,
+    opts?: { timeoutMs?: number; expectedSavedAtUnix?: number },
+  ): Promise<NavigationStatus> {
+    const bad = RemoteTeleop.finitePose(pose);
+    if (bad) return Promise.reject(new Error(`moveWaypoint: ${bad}`));
+    return this.navigationRequest("move_waypoint", {
+      name, x: pose.x, y: pose.y, yaw: pose.yaw, map_sha256: mapSha256,
+      ...(opts?.expectedSavedAtUnix !== undefined
+        ? { expected_saved_at_unix: opts.expectedSavedAtUnix } : {}),
+    }, opts?.timeoutMs, "navigation_map");
+  }
+
+  /** Rename a waypoint. Refused when another waypoint on the map has the new name. */
+  renameWaypoint(
+    name: string, newName: string, mapSha256: string,
+    opts?: { timeoutMs?: number; expectedSavedAtUnix?: number },
+  ): Promise<NavigationStatus> {
+    return this.navigationRequest("rename_waypoint", {
+      name, new_name: newName, map_sha256: mapSha256,
+      ...(opts?.expectedSavedAtUnix !== undefined
+        ? { expected_saved_at_unix: opts.expectedSavedAtUnix } : {}),
+    }, opts?.timeoutMs, "navigation_map");
+  }
+
+  /**
+   * Drive to a point on the saved map. This MOVES THE ROBOT: it is the same trip as
+   * navigateToWaypoint() in every other respect (await it with awaitNavigation(goalId),
+   * stop it with cancelNavigation()). Without `yaw` the robot ends facing the way it
+   * travelled. Calling it again while your own trip is running replaces that trip: the
+   * old goal ends "canceled" with error "replaced by a new goal".
+   */
+  navigateToPose(
+    pose: { x: number; y: number; yaw?: number }, mapSha256: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<NavigationStatus> {
+    const bad = RemoteTeleop.finitePose(pose);
+    if (bad) return Promise.reject(new Error(`navigateToPose: ${bad}`));
+    return this.navigationRequest("start_pose", {
+      x: pose.x, y: pose.y, ...(pose.yaw !== undefined ? { yaw: pose.yaw } : {}),
+      map_sha256: mapSha256, goal_id: this.requestUuid(),
+    }, opts?.timeoutMs, "navigation_goal_pose");
+  }
+
+  /**
+   * Fetch the robot's active saved map. It arrives in small chunks and is rebuilt here;
+   * never rejects once sent (a failure resolves `ok: false`). The last map fetched is
+   * cached: pass `mapSha256` (from any NavigationStatus) to get it back without asking
+   * the robot when it is still the active one.
+   */
+  getNavigationMap(
+    opts?: { timeoutMs?: number; mapSha256?: string },
+  ): Promise<NavigationMapResult> {
+    if (supportsCapability(this.ackInfo, "navigation_map") === false) {
+      return Promise.reject(new Error(
+        "this robot does not advertise the navigation_map capability"));
+    }
+    if (opts?.mapSha256 && this.mapCache?.mapSha256 === opts.mapSha256) {
+      return Promise.resolve({ ok: true, map: this.mapCache });
+    }
+    const idleMs = opts?.timeoutMs ?? 5000;
+    return new Promise<NavigationMapResult>((resolve) => {
+      let attempts = 0;
+      const request = () => {
+        attempts += 1;
+        const requestId = this.requestUuid();
+        const frame = { type: "navigation", request_id: requestId, action: "get_map" };
+        const fail = (error: string) => {
+          const waiter = this.mapWaiters.get(requestId);
+          if (!waiter) return;
+          if (waiter.retry) clearInterval(waiter.retry);
+          clearTimeout(waiter.idle);
+          this.mapWaiters.delete(requestId);
+          // The channel is reliable, so silence means the request or the link was
+          // lost. One fresh request (a new id: the robot answers each id once).
+          if (attempts < 2) request();
+          else resolve({ ok: false, unreachable: true, error });
+        };
+        const idle = () => setTimeout(
+          () => fail(`navigation get_map: nothing arrived in ${idleMs}ms`), idleMs);
+        this.mapWaiters.set(requestId, {
+          resolve,
+          assembler: new MapChunkAssembler(),
+          // Retried under the SAME id until the first reply lands; the robot ignores
+          // the repeats.
+          retry: setInterval(() => { this.dcSend(frame); }, 750),
+          idle: idle(),
+          restart: () => {
+            const waiter = this.mapWaiters.get(requestId);
+            if (!waiter) return;
+            clearTimeout(waiter.idle);
+            waiter.idle = idle();
+          },
+        });
+        if (!this.dcSend(frame)) {
+          attempts = 2;
+          fail("navigation control channel is not open");
+        }
+      };
+      request();
+    });
+  }
+
+  /** The last map getNavigationMap() rebuilt, if any. */
+  latestNavigationMap(): NavigationMap | null { return this.mapCache; }
+  /** The last map pose received (see SensorStreamConfig.poseHz). */
+  latestMapPose(): MapPose | null { return this.mapPoseStat; }
 
   cancelNavigation(
     goalId?: string,
@@ -1519,6 +1743,15 @@ export class RemoteTeleop {
       return Promise.reject(new Error(
         "lidarMaxPoints must be an integer between 16 and 1440"));
     }
+    if (invalid(config.poseHz, 0, 5)) {
+      return Promise.reject(new Error("poseHz must be between 0 and 5"));
+    }
+    if (config.poseHz !== undefined &&
+        supportsCapability(this.ackInfo, "navigation_map") === false) {
+      return Promise.reject(new Error(
+        "this robot does not advertise the navigation_map capability"));
+    }
+    if (config.poseHz !== undefined) fields.pose_hz = config.poseHz;
     if (config.lidarHz !== undefined) fields.lidar_hz = config.lidarHz;
     if (config.imuHz !== undefined) fields.imu_hz = config.imuHz;
     if (config.lidarMaxPoints !== undefined)
@@ -2303,6 +2536,14 @@ export class RemoteTeleop {
         requestId, "sensor stream session closed"));
     }
     this.sensorWaiters.clear();
+    for (const waiter of [...this.mapWaiters.values()]) {
+      if (waiter.retry) clearInterval(waiter.retry);
+      clearTimeout(waiter.idle);
+      waiter.resolve({ ok: false, unreachable: true, error: "navigation session closed" });
+    }
+    this.mapWaiters.clear();
+    this.mapCache = null;
+    this.mapPoseStat = null;
     this.navigationStat = null;
     this.sensorStat = null;
     this.lidarStat = null;
@@ -2625,6 +2866,10 @@ export class RemoteTeleop {
       this.ingestPolicyStream(m);
     } else if (m.type === "navigation_status") {
       this.ingestNavigationStatus(m);
+    } else if (m.type === "navigation_map") {
+      this.ingestNavigationMap(m);
+    } else if (m.type === "map_pose") {
+      this.ingestMapPose(m);
     } else if (m.type === "sensor_stream_status") {
       this.ingestSensorStreamStatus(m);
     } else if (m.type === "lidar_scan") {
@@ -2847,13 +3092,28 @@ export class RemoteTeleop {
     if (typeof m.deleted === "boolean") status.deleted = m.deleted;
     if (Array.isArray(m.waypoints)) {
       status.waypoints = m.waypoints.flatMap((item) => {
-        if (!item || typeof item !== "object") return [];
-        const waypoint = item as Record<string, unknown>;
-        return typeof waypoint.name === "string" &&
-          typeof waypoint.saved_at_unix === "number"
-          ? [{ name: waypoint.name, savedAtUnix: waypoint.saved_at_unix }]
-          : [];
+        const waypoint = this.parseWaypoint(item);
+        return waypoint ? [waypoint] : [];
       });
+    }
+    const stored = this.parseWaypoint(m.waypoint);
+    if (stored) status.waypoint = stored;
+    const goal = m.goal_pose as Record<string, unknown> | undefined;
+    if (goal && typeof goal === "object" && typeof goal.x === "number" &&
+        typeof goal.y === "number" && typeof goal.yaw === "number") {
+      status.goalPose = { x: goal.x, y: goal.y, yaw: goal.yaw };
+    }
+
+    if (status.requestId) {
+      // A get_map the robot refused answers with a status, not chunks.
+      const mapWaiter = this.mapWaiters.get(status.requestId);
+      if (mapWaiter) {
+        if (mapWaiter.retry) clearInterval(mapWaiter.retry);
+        clearTimeout(mapWaiter.idle);
+        this.mapWaiters.delete(status.requestId);
+        mapWaiter.resolve({ ok: false, error: status.error ?? "the map is unavailable" });
+        return;
+      }
     }
 
     if (status.requestId) {
@@ -2884,6 +3144,47 @@ export class RemoteTeleop {
     }
   }
 
+  private parseWaypoint(item: unknown): WaypointSummary | null {
+    if (!item || typeof item !== "object") return null;
+    const w = item as Record<string, unknown>;
+    if (typeof w.name !== "string" || typeof w.saved_at_unix !== "number") return null;
+    const waypoint: WaypointSummary = { name: w.name, savedAtUnix: w.saved_at_unix };
+    if (typeof w.x === "number" && typeof w.y === "number" && typeof w.yaw === "number") {
+      waypoint.x = w.x; waypoint.y = w.y; waypoint.yaw = w.yaw;
+    }
+    if (typeof w.source === "string" && w.source) waypoint.source = w.source;
+    if (typeof w.verified === "boolean") waypoint.verified = w.verified;
+    return waypoint;
+  }
+
+  private ingestNavigationMap(m: Record<string, unknown>) {
+    if (typeof m.request_id !== "string") return;
+    const waiter = this.mapWaiters.get(m.request_id);
+    if (!waiter) return;                       // a request this client gave up on
+    if (waiter.retry) { clearInterval(waiter.retry); waiter.retry = null; }
+    const outcome = waiter.assembler.add(m);
+    if (outcome === null) { waiter.restart(); return; }
+    clearTimeout(waiter.idle);
+    this.mapWaiters.delete(m.request_id);
+    if (outcome instanceof Error) {
+      waiter.resolve({ ok: false, error: outcome.message });
+      return;
+    }
+    this.mapCache = outcome;
+    waiter.resolve({ ok: true, map: outcome });
+  }
+
+  private ingestMapPose(m: Record<string, unknown>) {
+    if (typeof m.x !== "number" || typeof m.y !== "number" || typeof m.yaw !== "number" ||
+        typeof m.map_sha256 !== "string") return;
+    const pose: MapPose = {
+      stamp: this.sensorStamp(m.stamp), mapSha256: m.map_sha256,
+      x: m.x, y: m.y, yaw: m.yaw,
+    };
+    this.mapPoseStat = pose;
+    this.o.onMapPose?.(pose);
+  }
+
   private ingestSensorStreamStatus(m: Record<string, unknown>) {
     const status: SensorStreamStatus = {
       ok: m.ok === true,
@@ -2894,6 +3195,8 @@ export class RemoteTeleop {
       lidarAvailable: m.lidar_available === true,
       imuAvailable: m.imu_available === true,
     };
+    if (typeof m.pose_hz === "number") status.poseHz = m.pose_hz;
+    if (typeof m.pose_available === "boolean") status.poseAvailable = m.pose_available;
     if (typeof m.error === "string" && m.error) status.error = m.error;
     this.sensorStat = status;
     const waiter = this.sensorWaiters.get(status.requestId);

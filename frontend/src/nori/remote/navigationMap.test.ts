@@ -1,0 +1,387 @@
+// The saved map, waypoints by pose and trips to a point (capabilities navigation_map and
+// navigation_goal_pose), run against the mock robot's wire behaviour.
+import { inflateSync } from "node:zlib";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  MAP_FREE, MAP_OCCUPIED, MAP_UNKNOWN, MapChunkAssembler, RemoteTeleop, mapContains,
+  mapToPixel, parseAck, pixelToMap,
+} from "@nori/sdk";
+import type { MapPose, NavigationMap, NavigationStatus } from "@nori/sdk";
+import {
+  MockDaemonSim, SIM_MAP_HEIGHT, SIM_MAP_ORIGIN, SIM_MAP_PNG_BASE64, SIM_MAP_PNG_BYTES,
+  SIM_MAP_RESOLUTION, SIM_MAP_WIDTH, simMapCell,
+} from "@nori/sdk/mock";
+
+type Frame = Record<string, unknown>;
+type Raw = {
+  ackInfo: unknown;
+  dcSend: (frame: Frame) => boolean;
+  handleTelemetry: (data: string) => void;
+};
+
+const SHA = "a".repeat(64);          // the sim's map fingerprint
+const ALL = ["named_navigation", "sensor_streams", "navigation_map", "navigation_goal_pose"];
+
+// A RemoteTeleop wired straight to a MockDaemonSim: every frame the client sends is
+// answered at once, as on a healthy link. `link.deliver = false` models a dead one.
+function session(capabilities = ALL) {
+  const statuses: NavigationStatus[] = [];
+  const poses: MapPose[] = [];
+  const sim = new MockDaemonSim({ capabilities });
+  const link = { deliver: true, clock: 0 };
+  const teleop = new RemoteTeleop({
+    arm: "right",
+    onNavigationStatus: (status: NavigationStatus) => statuses.push(status),
+    onMapPose: (pose: MapPose) => poses.push(pose),
+    signaling: { sendBye: () => {}, close: async () => {} },
+    onTelemetry: () => {}, onControlActive: () => {}, onConnState: () => {},
+  } as never);
+  const raw = teleop as unknown as Raw;
+  raw.ackInfo = parseAck({ type: "ack", accepted: true, protocol_version: 1, capabilities });
+  const sent: Frame[] = [];
+  const receive = (frames: Frame[]) => {
+    for (const frame of frames) raw.handleTelemetry(JSON.stringify(frame));
+  };
+  raw.dcSend = (frame) => {
+    sent.push(frame);
+    if (link.deliver) receive(sim.handleFrame(frame, link.clock));
+    return true;
+  };
+  // Advance the simulated robot, keeping its watchdog fed.
+  const run = (toMs: number, stepMs = 100) => {
+    for (; link.clock <= toMs; link.clock += stepMs) {
+      sim.handleFrame({ type: "control", seq: link.clock, jog: {} }, link.clock);
+      receive(sim.tick(link.clock));
+    }
+  };
+  return { teleop, raw, sim, sent, statuses, poses, link, run, receive };
+}
+
+function pngPixels(png: Uint8Array): { width: number; height: number; rows: Uint8Array[] } {
+  expect([...png.slice(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  let offset = 8, width = 0, height = 0;
+  const data: Uint8Array[] = [];
+  while (offset < png.length) {
+    const length = view.getUint32(offset);
+    const kind = String.fromCharCode(...png.slice(offset + 4, offset + 8));
+    const body = png.slice(offset + 8, offset + 8 + length);
+    if (kind === "IHDR") {
+      width = view.getUint32(offset + 8); height = view.getUint32(offset + 12);
+      expect([body[8], body[9]]).toEqual([8, 0]);        // 8-bit greyscale
+    }
+    if (kind === "IDAT") data.push(body);
+    offset += 12 + length;
+  }
+  const raw = inflateSync(Buffer.concat(data));
+  const rows: Uint8Array[] = [];
+  for (let row = 0; row < height; row += 1) {
+    expect(raw[row * (width + 1)]).toBe(0);              // filter type "none"
+    rows.push(raw.subarray(row * (width + 1) + 1, (row + 1) * (width + 1)));
+  }
+  return { width, height, rows };
+}
+
+describe("map and pixel arithmetic", () => {
+  const map = { width: 80, height: 60, resolution: 0.05, origin: { x: -1, y: -0.5 } };
+
+  it("puts the origin at the image's bottom-left and y upward", () => {
+    expect(mapToPixel(map, -1, -0.5)).toEqual({ px: 0, py: 60 });
+    expect(mapToPixel(map, 3, 2.5)).toEqual({ px: 80, py: 0 });     // top-right corner
+    const mid = mapToPixel(map, 0, 0);
+    expect(mid.px).toBeCloseTo(20); expect(mid.py).toBeCloseTo(50);
+  });
+
+  it("round-trips, and knows what is on the image", () => {
+    const { px, py } = mapToPixel(map, 1.234, 0.777);
+    const back = pixelToMap(map, px, py);
+    expect(back.x).toBeCloseTo(1.234); expect(back.y).toBeCloseTo(0.777);
+    expect(mapContains(map, 0, 0)).toBe(true);
+    expect(mapContains(map, -1.01, 0)).toBe(false);
+    expect(mapContains(map, 0, 2.51)).toBe(false);
+  });
+});
+
+describe("MapChunkAssembler", () => {
+  const chunks = (text: string, size: number): Frame[] => {
+    const n = Math.ceil(text.length / size);
+    return Array.from({ length: n }, (_, i) => ({
+      i, n, data: text.slice(i * size, (i + 1) * size),
+      ...(i === 0 ? {
+        map_sha256: SHA, format: "png", bytes: SIM_MAP_PNG_BYTES, width: SIM_MAP_WIDTH,
+        height: SIM_MAP_HEIGHT, resolution: SIM_MAP_RESOLUTION, origin: SIM_MAP_ORIGIN,
+      } : {}),
+    }));
+  };
+
+  it("rebuilds the map from chunks in any order, tolerating repeats", () => {
+    const parts = chunks(SIM_MAP_PNG_BASE64, 40);
+    expect(parts.length).toBeGreaterThan(2);
+    const assembler = new MapChunkAssembler();
+    const order = [...parts.slice(1).reverse(), parts[1], parts[0]];
+    const results = order.map((part) => assembler.add(part));
+    expect(results.slice(0, -1).every((result) => result === null)).toBe(true);
+    const map = results[results.length - 1] as NavigationMap;
+    expect(map.png.length).toBe(SIM_MAP_PNG_BYTES);
+    expect(map).toMatchObject({ mapSha256: SHA, width: SIM_MAP_WIDTH, height: SIM_MAP_HEIGHT,
+      resolution: SIM_MAP_RESOLUTION, origin: SIM_MAP_ORIGIN });
+  });
+
+  it("reports chunks that cannot describe one map", () => {
+    const parts = chunks(SIM_MAP_PNG_BASE64, 40);
+    expect(new MapChunkAssembler().add({ i: 0, n: 0, data: "AAAA" })).toBeInstanceOf(Error);
+    expect(new MapChunkAssembler().add({ i: 3, n: 2, data: "AAAA" })).toBeInstanceOf(Error);
+    const changed = new MapChunkAssembler();
+    changed.add(parts[1]);
+    expect(changed.add({ ...parts[2], n: 99 })).toBeInstanceOf(Error);
+    const bare = new MapChunkAssembler();
+    expect(bare.add({ i: 0, n: 1, data: "AAAA" })).toBeInstanceOf(Error);     // no size
+    const short = new MapChunkAssembler();
+    const wrong = chunks(SIM_MAP_PNG_BASE64, 400).map((part) => ({ ...part, bytes: 5 }));
+    expect(short.add(wrong[0])).toBeInstanceOf(Error);                        // wrong length
+  });
+});
+
+describe("the saved map", () => {
+  it("is fetched in chunks and rebuilt, and matches the room the robot checks against", async () => {
+    const { teleop, sent } = session();
+    const result = await teleop.getNavigationMap();
+    expect(result.ok).toBe(true);
+    const map = result.map!;
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ type: "navigation", action: "get_map" });
+    expect(map).toMatchObject({ mapSha256: SHA, width: SIM_MAP_WIDTH, height: SIM_MAP_HEIGHT });
+    const image = pngPixels(map.png);
+    expect([image.width, image.height]).toEqual([SIM_MAP_WIDTH, SIM_MAP_HEIGHT]);
+    const seen = new Set<number>();
+    for (let row = 0; row < image.height; row += 1) {
+      for (let column = 0; column < image.width; column += 1) {
+        expect(image.rows[row][column]).toBe(simMapCell(column, row));
+        seen.add(image.rows[row][column]);
+      }
+    }
+    expect([...seen].sort((a, b) => a - b)).toEqual([MAP_OCCUPIED, MAP_UNKNOWN, MAP_FREE]);
+    // The schema's rule: a wall along the bottom, free space just above it.
+    const floor = mapToPixel(map, 0, SIM_MAP_ORIGIN.y + 0.01);
+    expect(image.rows[Math.floor(floor.py)][Math.floor(floor.px)]).toBe(MAP_OCCUPIED);
+    const open = mapToPixel(map, 0, 0);
+    expect(image.rows[Math.floor(open.py)][Math.floor(open.px)]).toBe(MAP_FREE);
+  });
+
+  it("is served from the cache when the fingerprint still matches", async () => {
+    const { teleop, sent } = session();
+    const first = await teleop.getNavigationMap();
+    const again = await teleop.getNavigationMap({ mapSha256: SHA });
+    expect(again.map).toBe(first.map);
+    expect(sent).toHaveLength(1);
+    await teleop.getNavigationMap({ mapSha256: "b".repeat(64) });    // a different map
+    expect(sent).toHaveLength(2);
+    expect(teleop.latestNavigationMap()).not.toBeNull();
+  });
+
+  it("resolves a refusal instead of waiting", async () => {
+    const { teleop, raw, sent, link, statuses } = session();
+    link.deliver = false;
+    const pending = teleop.getNavigationMap();
+    raw.handleTelemetry(JSON.stringify({
+      type: "navigation_status", request_id: sent[0].request_id, ok: false,
+      state: "idle", active: false, error: "could not read active map",
+    }));
+    await expect(pending).resolves.toEqual({ ok: false, error: "could not read active map" });
+    expect(statuses).toEqual([]);          // not a navigation event for listeners
+  });
+
+  it("rejects up front on a robot without the capability", async () => {
+    const { teleop } = session(["named_navigation"]);
+    await expect(teleop.getNavigationMap()).rejects.toThrow(/navigation_map/);
+    await expect(teleop.rememberWaypointAt("Sofa", { x: 0, y: 0, yaw: 0 }, SHA))
+      .rejects.toThrow(/navigation_map/);
+    await expect(teleop.navigateToPose({ x: 0, y: 0 }, SHA))
+      .rejects.toThrow(/navigation_goal_pose/);
+  });
+
+  describe("on a silent link", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("retries the same id, asks once more under a new id, then reports unreachable", async () => {
+      const { teleop, sent, link } = session();
+      link.deliver = false;
+      const pending = teleop.getNavigationMap({ timeoutMs: 2000 });
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(sent.length).toBe(3);                              // sent, plus two retries
+      expect(new Set(sent.map((frame) => frame.request_id)).size).toBe(1);
+      await vi.advanceTimersByTimeAsync(500);                   // idle: a fresh request
+      expect(new Set(sent.map((frame) => frame.request_id)).size).toBe(2);
+      await vi.advanceTimersByTimeAsync(2100);
+      await expect(pending).resolves.toMatchObject({ ok: false, unreachable: true });
+    });
+
+    it("stops retrying once the first chunk lands and waits for the rest", async () => {
+      const { teleop, raw, sim, sent, link } = session();
+      link.deliver = false;
+      const pending = teleop.getNavigationMap({ timeoutMs: 2000 });
+      const frames = sim.handleFrame(sent[0], 0);
+      raw.handleTelemetry(JSON.stringify(frames[0]));
+      await vi.advanceTimersByTimeAsync(1800);                  // under the idle limit
+      expect(sent).toHaveLength(1);                             // no retries after a chunk
+      for (const frame of frames.slice(1)) raw.handleTelemetry(JSON.stringify(frame));
+      await expect(pending).resolves.toMatchObject({ ok: true });
+    });
+  });
+});
+
+describe("waypoints by pose", () => {
+  it("places, lists with poses, moves and renames", async () => {
+    const { teleop } = session();
+    const placed = await teleop.rememberWaypointAt("Sofa", { x: 0, y: 0, yaw: 1.5 }, SHA);
+    expect(placed).toMatchObject({ ok: true, replaced: false,
+      waypoint: { name: "Sofa", x: 0, y: 0, yaw: 1.5, source: "placed", verified: false } });
+    expect(placed.error).toBeUndefined();
+
+    const listed = await teleop.listWaypoints();
+    expect(listed.waypoints).toEqual([placed.waypoint]);
+
+    const moved = await teleop.moveWaypoint("sofa", { x: 0.5, y: 0.2, yaw: 0 }, SHA,
+      { expectedSavedAtUnix: placed.waypoint!.savedAtUnix });
+    expect(moved).toMatchObject({ ok: true, waypoint: { name: "Sofa", x: 0.5, y: 0.2 } });
+
+    const renamed = await teleop.renameWaypoint("Sofa", "Couch", SHA);
+    expect(renamed).toMatchObject({ ok: true, waypoint: { name: "Couch", x: 0.5 } });
+    expect((await teleop.listWaypoints()).waypoints?.map((w) => w.name)).toEqual(["Couch"]);
+  });
+
+  it("moves a pose clear of a wall and says so, and refuses one it cannot place", async () => {
+    const { teleop } = session();
+    // 0.10 m inside the left wall's clearance: moved out, ok stays true.
+    const near = await teleop.rememberWaypointAt(
+      "By the wall", { x: SIM_MAP_ORIGIN.x + 0.2, y: 0, yaw: 0 }, SHA);
+    expect(near.ok).toBe(true);
+    expect(near.error).toMatch(/^adjusted: moved 0\.\d\d m/);
+    expect(near.waypoint!.x!).toBeGreaterThan(SIM_MAP_ORIGIN.x + 0.3);
+    // The middle of the cabinet: no clear cell within reach.
+    const inside = await teleop.rememberWaypointAt("Cabinet", { x: 1.05, y: 1.0, yaw: 0 }, SHA);
+    expect(inside).toMatchObject({ ok: false });
+    expect(inside.error).toMatch(/too close to an obstacle/);
+    const off = await teleop.rememberWaypointAt("Outside", { x: 9, y: 9, yaw: 0 }, SHA);
+    expect(off.error).toMatch(/outside the map/);
+    expect((await teleop.listWaypoints()).waypoints?.map((w) => w.name)).toEqual(["By the wall"]);
+  });
+
+  it("refuses edits from a stale view", async () => {
+    const { teleop } = session();
+    const placed = await teleop.rememberWaypointAt("Sofa", { x: 0, y: 0, yaw: 0 }, SHA);
+    const oldMap = await teleop.moveWaypoint("Sofa", { x: 0.5, y: 0, yaw: 0 }, "b".repeat(64));
+    expect(oldMap.error).toMatch(/map has changed/);
+    const stale = await teleop.moveWaypoint("Sofa", { x: 0.5, y: 0, yaw: 0 }, SHA,
+      { expectedSavedAtUnix: placed.waypoint!.savedAtUnix + 1 });
+    expect(stale.error).toMatch(/changed by someone else/);
+    const staleDelete = await teleop.deleteWaypoint("Sofa",
+      { expectedSavedAtUnix: placed.waypoint!.savedAtUnix + 1 });
+    expect(staleDelete).toMatchObject({ ok: false, deleted: false });
+    await teleop.rememberWaypointAt("Desk", { x: 0.5, y: 0.5, yaw: 0 }, SHA);
+    expect((await teleop.renameWaypoint("Sofa", "DESK", SHA)).error).toMatch(/already exists/);
+    expect((await teleop.renameWaypoint("Nope", "X", SHA)).error).toMatch(/no place named/);
+  });
+
+  it("refuses a non-finite pose before sending anything", async () => {
+    const { teleop, sent } = session();
+    await expect(teleop.rememberWaypointAt("Sofa", { x: NaN, y: 0, yaw: 0 }, SHA))
+      .rejects.toThrow(/finite/);
+    await expect(teleop.navigateToPose({ x: 0, y: Infinity }, SHA)).rejects.toThrow(/finite/);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe("a trip to a point", () => {
+  it("sends the point and the map it was placed on, and reports the goal pose", async () => {
+    const { teleop, sent } = session();
+    const started = await teleop.navigateToPose({ x: 1.5, y: 0 }, SHA);
+    expect(sent[0]).toMatchObject({ type: "navigation", action: "start_pose",
+      x: 1.5, y: 0, map_sha256: SHA });
+    expect(sent[0]).not.toHaveProperty("yaw");
+    expect(String(sent[0].goal_id)).toMatch(/^[0-9a-f-]{36}$/);
+    expect(started).toMatchObject({ ok: true, state: "navigating", active: true,
+      goalId: sent[0].goal_id });
+    expect(started.name).toBeUndefined();
+    // No heading asked for: facing the way it travels (straight along +x here).
+    expect(started.goalPose).toMatchObject({ x: 1.5, y: 0 });
+    expect(started.goalPose!.yaw).toBeCloseTo(0);
+  });
+
+  it("arrives, and the robot's pose follows it on the map", async () => {
+    const { teleop, poses, run } = session();
+    expect((await teleop.configureSensorStreams({ poseHz: 5 }))).toMatchObject(
+      { ok: true, poseHz: 5, poseAvailable: true });
+    const started = await teleop.navigateToPose({ x: 1.5, y: 0, yaw: 1.0 }, SHA);
+    const arrived = teleop.awaitNavigation(started.goalId!);
+    run(2000);
+    await expect(arrived).resolves.toMatchObject({ state: "succeeded", active: false,
+      goalPose: { x: 1.5, y: 0, yaw: 1.0 } });
+    expect(poses.length).toBeGreaterThan(5);
+    expect(poses[0].mapSha256).toBe(SHA);
+    expect(poses[0].x).toBeLessThan(0.3);
+    expect(poses[poses.length - 1]).toMatchObject({ x: 1.5, y: 0, yaw: 1.0 });
+    expect(teleop.latestMapPose()).toMatchObject({ x: 1.5 });
+  });
+
+  it("a new point replaces the running trip, which ends canceled", async () => {
+    const { teleop, statuses, run } = session();
+    const first = await teleop.navigateToPose({ x: 1.5, y: 0 }, SHA);
+    const firstDone = teleop.awaitNavigation(first.goalId!);
+    run(500);
+    const second = await teleop.navigateToPose({ x: 0.2, y: 1.0 }, SHA);
+    expect(second).toMatchObject({ ok: true, state: "navigating" });
+    expect(second.goalId).not.toBe(first.goalId);
+    await expect(firstDone).resolves.toMatchObject({
+      state: "canceled", active: false, error: "replaced by a new goal" });
+    run(2500);
+    expect(statuses[statuses.length - 1]).toMatchObject({
+      state: "succeeded", goalId: second.goalId, goalPose: { x: 0.2, y: 1.0 } });
+  });
+
+  it("refuses a point it cannot place, without moving", async () => {
+    const { teleop } = session();
+    const refused = await teleop.navigateToPose({ x: 1.05, y: 1.0 }, SHA);
+    expect(refused).toMatchObject({ ok: false, active: false });
+    expect(refused.error).toMatch(/too close to an obstacle/);
+    const stale = await teleop.navigateToPose({ x: 0, y: 0 }, "b".repeat(64));
+    expect(stale.error).toMatch(/map has changed/);
+  });
+
+  it("reaching a placed waypoint verifies it", async () => {
+    const { teleop, run } = session();
+    await teleop.rememberWaypointAt("Sofa", { x: 0.5, y: 0.5, yaw: 0 }, SHA);
+    const started = await teleop.navigateToWaypoint("Sofa");
+    expect(started.goalPose).toEqual({ x: 0.5, y: 0.5, yaw: 0 });
+    run(2000);
+    expect((await teleop.listWaypoints()).waypoints![0]).toMatchObject(
+      { name: "Sofa", verified: true });
+  });
+});
+
+describe("the map-pose stream", () => {
+  it("validates the rate and needs the map capability", async () => {
+    const { teleop } = session();
+    await expect(teleop.configureSensorStreams({ poseHz: 6 })).rejects.toThrow(/poseHz/);
+    const old = session(["named_navigation", "sensor_streams"]);
+    await expect(old.teleop.configureSensorStreams({ poseHz: 1 }))
+      .rejects.toThrow(/navigation_map/);
+    // LiDAR-only configuration on an older robot is untouched.
+    await expect(old.teleop.configureSensorStreams({ lidarHz: 1 }))
+      .resolves.toMatchObject({ ok: true });
+  });
+
+  it("is off until asked for, and stops when set to zero", async () => {
+    const { teleop, poses, run } = session();
+    run(500);
+    expect(poses).toEqual([]);
+    await teleop.configureSensorStreams({ poseHz: 2 });
+    run(1500);
+    const count = poses.length;
+    expect(count).toBeGreaterThan(0);
+    await teleop.configureSensorStreams({ poseHz: 0 });
+    run(2500);
+    expect(poses.length).toBe(count);
+  });
+});
