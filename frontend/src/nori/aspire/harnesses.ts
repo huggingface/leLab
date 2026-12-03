@@ -16,13 +16,15 @@ export interface SavedHarness {
 }
 
 export const HARNESSES_CHANGED = "nori-agent-harnesses-changed";
+// A late task-status poll may still try to archive a harness after the user deletes it.
+const DELETED = "null";
 
 function prefix(owner: string, model: string) {
   return `nori:agent-harness:${encodeURIComponent(owner)}:${model}:`;
 }
 
 function parse(value: string | null, model: string): SavedHarness | null {
-  if (!value) return null;
+  if (!value || value === DELETED) return null;
   try {
     const entry = JSON.parse(value);
     const s = entry?.snapshot;
@@ -36,9 +38,22 @@ function parse(value: string | null, model: string): SavedHarness | null {
 
 export function saveHarness(owner: string, id: string, label: string, snapshot: HarnessSnapshot) {
   const key = prefix(owner, snapshot.model) + id;
-  const prior = parse(localStorage.getItem(key), snapshot.model);
+  const stored = localStorage.getItem(key);
+  if (stored === DELETED) return;
+  const prior = parse(stored, snapshot.model);
   if (prior && prior.snapshot.revision >= snapshot.revision) return;
   localStorage.setItem(key, JSON.stringify({ id, label, snapshot }));
+  window.dispatchEvent(new Event(HARNESSES_CHANGED));
+}
+
+export async function copyHarness(owner: string, model: string, id: string) {
+  const entry = parse(localStorage.getItem(prefix(owner, model) + id), model);
+  if (!entry) throw new Error("Harness is unavailable.");
+  await navigator.clipboard.writeText(JSON.stringify(entry, null, 2));
+}
+
+export function deleteHarness(owner: string, model: string, id: string) {
+  localStorage.setItem(prefix(owner, model) + id, DELETED);
   window.dispatchEvent(new Event(HARNESSES_CHANGED));
 }
 

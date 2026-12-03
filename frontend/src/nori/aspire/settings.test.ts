@@ -90,6 +90,31 @@ describe("agent settings", () => {
 });
 
 describe("model-built harnesses", () => {
+  it("copies the full local record and keeps deleted harnesses out of later task polls", async () => {
+    const { copyHarness, deleteHarness, listHarnesses, saveHarness } = await import("./harnesses");
+    const storage = Object.create({
+      getItem(this: Record<string, string>, key: string) { return this[key] ?? null; },
+      setItem(this: Record<string, string>, key: string, value: string) { this[key] = value; },
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("localStorage", storage);
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    try {
+      const id = "test-run";
+      const snapshot = { version: 1 as const, interface: "codex-toolbox-v1" as const, model: "gpt-6.2-astra",
+        revision: 3, tools: [{ name: "arm", description: "arm.py", source: "def lift():\n    return 1\n" }] };
+      for (const owner of ["alice", "bob"]) saveHarness(owner, id, "Pick", snapshot);
+      await copyHarness("alice", snapshot.model, id);
+      expect(JSON.parse(writeText.mock.calls[0][0])).toEqual({ id, label: "Pick", snapshot });
+      deleteHarness("alice", snapshot.model, id);
+      saveHarness("alice", id, "Pick", { ...snapshot, revision: 4 });
+      expect(listHarnesses("alice", snapshot.model, "codex")).toEqual([]);
+      expect(listHarnesses("bob", snapshot.model, "codex")).toHaveLength(1);
+      await expect(copyHarness("alice", snapshot.model, id)).rejects.toThrow("unavailable");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("loads a specific local run only for its account and model", async () => {
     const { saveHarness, listHarnesses } = await import("./harnesses");
     const storage = Object.create({

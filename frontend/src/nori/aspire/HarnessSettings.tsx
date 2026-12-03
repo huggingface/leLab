@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
+import { toast } from "@/hooks/use-toast";
 import { EFFORTS, MODELS, PRIMITIVES, modelSpeeds, type AgentSettings } from "./settings";
-import { HARNESSES_CHANGED, listHarnesses, type SavedHarness } from "./harnesses";
+import { HARNESSES_CHANGED, copyHarness, deleteHarness, listHarnesses, type SavedHarness } from "./harnesses";
 
 const selectStyle = "min-w-0 max-w-full rounded border border-nori-h14131a/20 bg-transparent px-1 py-0.5";
 const labelStyle = "flex min-w-0 items-center gap-1.5";
@@ -19,10 +20,13 @@ export function HarnessSettings({ settings, tune, owner, selected, onSelect }: P
   const speeds = modelSpeeds(settings.model);
   const [saved, setSaved] = useState<SavedHarness[]>([]);
   const [storageError, setStorageError] = useState(false);
+  const selectedEntry = saved.find((entry) => entry.id === selected);
   useEffect(() => {
     function refresh() {
       try {
-        setSaved(owner && settings.harness !== "nori" ? listHarnesses(owner, settings.model, settings.harness) : []);
+        const entries = owner && settings.harness !== "nori" ? listHarnesses(owner, settings.model, settings.harness) : [];
+        setSaved(entries);
+        if (selected && !entries.some((entry) => entry.id === selected)) onSelect("");
         setStorageError(false);
       } catch {
         setSaved([]);
@@ -36,7 +40,31 @@ export function HarnessSettings({ settings, tune, owner, selected, onSelect }: P
       window.removeEventListener(HARNESSES_CHANGED, refresh);
       window.removeEventListener("storage", refresh);
     };
-  }, [owner, settings.model, settings.harness]);
+  }, [owner, settings.model, settings.harness, selected, onSelect]);
+
+  async function chooseHarness(option: HTMLOptionElement) {
+    const action = option.dataset.action;
+    if (!action) {
+      onSelect(option.value);
+      return;
+    }
+    if (!owner || !selectedEntry) return;
+    if (action === "copy") {
+      try {
+        await copyHarness(owner, settings.model, selectedEntry.id);
+        toast({ title: "Harness JSON copied to clipboard." });
+      } catch {
+        toast({ title: "Could not copy the harness. Check clipboard access.", variant: "destructive" });
+      }
+      return;
+    }
+    if (!window.confirm(`Delete the local harness “${selectedEntry.label}” (${selectedEntry.id.slice(0, 8)}) from this browser?`)) return;
+    try {
+      deleteHarness(owner, settings.model, selectedEntry.id);
+    } catch {
+      toast({ title: "Could not delete the local harness.", variant: "destructive" });
+    }
+  }
 
   function chooseModel(model: AgentSettings["model"], codex = false) {
     onSelect("");
@@ -90,7 +118,7 @@ export function HarnessSettings({ settings, tune, owner, selected, onSelect }: P
         </label>
       ) : (
         <label className={labelStyle}>local harness
-          <select className={selectStyle} value={selected} onChange={(e) => onSelect(e.target.value)}>
+          <select className={selectStyle} value={selected} onChange={(e) => void chooseHarness(e.currentTarget.selectedOptions[0])}>
             <option value="">Build a new harness</option>
             {saved.map((h) => (
               <option key={h.id} value={h.id}>
@@ -98,6 +126,10 @@ export function HarnessSettings({ settings, tune, owner, selected, onSelect }: P
                 {h.snapshot.interface === "codex-toolbox-v1" ? " · Codex modules" : h.snapshot.interface === "robot-sdk-v1" ? " · robot SDK" : " · legacy primitives"}
               </option>
             ))}
+            <optgroup label="Selected harness">
+              <option value=":copy" data-action="copy" disabled={!selectedEntry}>Copy harness JSON</option>
+              <option value=":delete" data-action="delete" disabled={!selectedEntry}>Delete local harness…</option>
+            </optgroup>
           </select>
         </label>
       )}
