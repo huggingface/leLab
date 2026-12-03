@@ -188,8 +188,15 @@ await teleop.awaitNavigation(started.goalId);
 
 Poses are metres and radians in the saved map's frame: x to the right and y up on the
 image, yaw counter-clockwise from +x. `mapToPixel()` and `pixelToMap()` convert to and from
-image pixels (row 0 is the top). The image has three values: `MAP_OCCUPIED` (0),
+image pixels for drawing (row 0 is the top). To ask which cell a point is in, use
+`mapToCell()` or `mapContains()`: they apply the robot's rule for points on grid lines and
+edges, which flooring a pixel does not. The image has three values: `MAP_OCCUPIED` (0),
 `MAP_FREE` (255) and `MAP_UNKNOWN` (128).
+
+`getNavigationMap()` takes `timeoutMs` (the whole fetch, 60 s by default) and
+`idleTimeoutMs` (silence before it asks once more, 5 s). Calls made while a fetch is in
+flight share it, and the cached map is dropped when a status reports a different active
+map.
 
 - **Places:** `listWaypoints()` now returns `x`, `y`, `yaw`, `source` and `verified` for
   each. `rememberWaypointAt(name, pose, mapSha256)`, `moveWaypoint(...)` and
@@ -203,10 +210,19 @@ image pixels (row 0 is the top). The image has three values: `MAP_OCCUPIED` (0),
 - **`navigateToPose()` is a trip like any other.** Without `yaw` the robot ends facing the
   way it travelled. Calling it (or `navigateToWaypoint()`) again while your own trip is
   running replaces that trip: the old goal ends `canceled` with `error: "replaced by a new
-  goal"`. Other sessions are still refused while a trip runs.
+  goal"`. The robot can refuse the replacement ("try again in a moment") while the
+  earlier trip is still starting or being canceled; that reply describes the earlier
+  trip, so check `ok` before using its `goalId`. Other sessions are still refused while a
+  trip runs.
+- **Starting and waiting.** A start's reply is usually `starting` or `preparing`, and a
+  robot whose navigation was not running can stay in `preparing` for one to three minutes.
+  `awaitNavigation()` now waits 300 s by default (it was 120 s) and answers at once for any
+  of the last 32 finished goals, including one replaced before it was awaited. The two
+  start calls wait 10 s for their acknowledgement (it was 5 s).
 - **Where the robot is:** `configureSensorStreams({ poseHz: 2 })` turns on `onMapPose`
   (up to 5 Hz). Frames arrive only while the robot is localized on its saved map, so
-  silence means "not localized now"; check `mapSha256` before drawing a pose on a map.
+  silence means "not localized now": compare a pose's `receivedAtMs` with `Date.now()`
+  and grey it out after a few seconds. Check `mapSha256` before drawing a pose on a map.
 
 ## LiDAR and IMU
 

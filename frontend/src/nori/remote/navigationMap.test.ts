@@ -4,7 +4,7 @@ import { inflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MAP_FREE, MAP_OCCUPIED, MAP_UNKNOWN, MapChunkAssembler, RemoteTeleop, mapContains,
-  mapToPixel, parseAck, pixelToMap,
+  mapToCell, mapToPixel, parseAck, pixelToMap,
 } from "@nori/sdk";
 import type { MapPose, NavigationMap, NavigationStatus } from "@nori/sdk";
 import {
@@ -99,6 +99,33 @@ describe("map and pixel arithmetic", () => {
     expect(mapContains(map, 0, 0)).toBe(true);
     expect(mapContains(map, -1.01, 0)).toBe(false);
     expect(mapContains(map, 0, 2.51)).toBe(false);
+  });
+
+  it("puts a point on an edge or a grid line in the cell the robot puts it in", () => {
+    // The robot floors (y - origin) / resolution, so a point on a grid line belongs to
+    // the cell ABOVE it: the bottom and left edges are on the map, the top and right
+    // edges are not. Flooring mapToPixel() gets every one of these wrong.
+    expect(mapToCell(map, -1, -0.5)).toEqual({ column: 0, row: 59 });
+    expect(mapContains(map, 0, -0.5)).toBe(true);        // the bottom edge
+    expect(mapToCell(map, 0, 2.5)).toBeNull();           // the top edge
+    expect(mapToCell(map, 3, 0)).toBeNull();             // the right edge
+    expect(mapToCell(map, 2.999, 2.499)).toEqual({ column: 79, row: 0 });
+    expect(mapToCell(map, NaN, 0)).toBeNull();
+    expect(mapToCell({ ...map, resolution: 0 }, 0, 0)).toBeNull();
+    // Every cell, at its corner and its centre, against the robot's own formula.
+    for (let row = -1; row <= map.height; row += 1) {
+      for (let column = -1; column <= map.width; column += 1) {
+        for (const offset of [0, 0.025]) {
+          const x = map.origin.x + column * 0.05 + offset;
+          const y = map.origin.y + (map.height - 1 - row) * 0.05 + offset;
+          const c = Math.floor((x - map.origin.x) / 0.05);
+          const up = Math.floor((y - map.origin.y) / 0.05);
+          const on = c >= 0 && up >= 0 && c < map.width && up < map.height;
+          expect(mapToCell(map, x, y)).toEqual(
+            on ? { column: c, row: map.height - 1 - up } : null);
+        }
+      }
+    }
   });
 });
 
@@ -207,7 +234,7 @@ describe("the saved map", () => {
     it("retries the same id, asks once more under a new id, then reports unreachable", async () => {
       const { teleop, sent, link } = session();
       link.deliver = false;
-      const pending = teleop.getNavigationMap({ timeoutMs: 2000 });
+      const pending = teleop.getNavigationMap({ idleTimeoutMs: 2000 });
       await vi.advanceTimersByTimeAsync(1600);
       expect(sent.length).toBe(3);                              // sent, plus two retries
       expect(new Set(sent.map((frame) => frame.request_id)).size).toBe(1);
@@ -220,7 +247,7 @@ describe("the saved map", () => {
     it("stops retrying once the first chunk lands and waits for the rest", async () => {
       const { teleop, raw, sim, sent, link } = session();
       link.deliver = false;
-      const pending = teleop.getNavigationMap({ timeoutMs: 2000 });
+      const pending = teleop.getNavigationMap({ idleTimeoutMs: 2000 });
       const frames = sim.handleFrame(sent[0], 0);
       raw.handleTelemetry(JSON.stringify(frames[0]));
       await vi.advanceTimersByTimeAsync(1800);                  // under the idle limit
@@ -228,6 +255,91 @@ describe("the saved map", () => {
       for (const frame of frames.slice(1)) raw.handleTelemetry(JSON.stringify(frame));
       await expect(pending).resolves.toMatchObject({ ok: true });
     });
+
+    it("a repeated chunk is not progress and cannot keep a stalled fetch alive", async () => {
+      const { teleop, raw, sim, sent, link } = session();
+      link.deliver = false;
+      const pending = teleop.getNavigationMap({ idleTimeoutMs: 1000 });
+      const first = JSON.stringify(sim.handleFrame(sent[0], 0)[0]);
+      for (let elapsed = 0; elapsed < 3000; elapsed += 300) {
+        raw.handleTelemetry(first);                      // the same chunk, again and again
+        await vi.advanceTimersByTimeAsync(300);
+      }
+      await expect(pending).resolves.toMatchObject({ ok: false, unreachable: true });
+    });
+
+    it("bounds the whole fetch however slowly chunks trickle", async () => {
+      const { teleop, raw, sim, sent, link } = session();
+      link.deliver = false;
+      const pending = teleop.getNavigationMap({ timeoutMs: 2500, idleTimeoutMs: 2000 });
+      const frames = sim.handleFrame(sent[0], 0);
+      raw.handleTelemetry(JSON.stringify(frames[0]));
+      await vi.advanceTimersByTimeAsync(1500);
+      raw.handleTelemetry(JSON.stringify(frames[1]));    // progress, but too slow overall
+      await vi.advanceTimersByTimeAsync(1100);
+      await expect(pending).resolves.toMatchObject({ ok: false, unreachable: true });
+      await expect(pending).resolves.toMatchObject({ error: expect.stringContaining("2500ms") });
+    });
+
+    it("a first request that comes back to life still completes the fetch", async () => {
+      const { teleop, raw, sim, sent, link } = session();
+      link.deliver = false;
+      const pending = teleop.getNavigationMap({ idleTimeoutMs: 1000 });
+      const frames = sim.handleFrame(sent[0], 0);
+      raw.handleTelemetry(JSON.stringify(frames[0]));
+      await vi.advanceTimersByTimeAsync(1100);           // stalled: asked again, new id
+      expect(new Set(sent.map((frame) => frame.request_id)).size).toBe(2);
+      for (const frame of frames.slice(1)) raw.handleTelemetry(JSON.stringify(frame));
+      await expect(pending).resolves.toMatchObject({ ok: true });
+      const count = sent.length;
+      await vi.advanceTimersByTimeAsync(5000);           // every timer was cleared
+      expect(sent.length).toBe(count);
+    });
+
+    it("resolves unreachable, with no timer left behind, when the session stops mid-fetch", async () => {
+      const { teleop, sent, link } = session();
+      link.deliver = false;
+      const pending = teleop.getNavigationMap();
+      await vi.advanceTimersByTimeAsync(100);
+      await teleop.stop();
+      await expect(pending).resolves.toMatchObject({
+        ok: false, unreachable: true, error: "navigation session closed" });
+      const count = sent.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sent.length).toBe(count);
+    });
+  });
+
+  it("shares one transfer between calls made while it is in flight", async () => {
+    const { teleop, raw, sim, sent, link } = session();
+    link.deliver = false;
+    const first = teleop.getNavigationMap();
+    const second = teleop.getNavigationMap();
+    expect(sent).toHaveLength(1);
+    for (const frame of sim.handleFrame(sent[0], 0)) raw.handleTelemetry(JSON.stringify(frame));
+    expect((await first).map).toBe((await second).map);
+  });
+
+  it("forgets the cached map when the robot reports a different active map", async () => {
+    const { teleop, raw, sent } = session();
+    await teleop.getNavigationMap();
+    raw.handleTelemetry(JSON.stringify({
+      type: "navigation_status", ok: true, state: "idle", active: false,
+      map_sha256: "b".repeat(64),
+    }));
+    expect(teleop.latestNavigationMap()).toBeNull();
+    await teleop.getNavigationMap({ mapSha256: SHA });   // no longer cached: asks
+    expect(sent.filter((frame) => frame.action === "get_map")).toHaveLength(2);
+  });
+
+  it("fails a transfer whose chunks are outside the protocol's bounds", async () => {
+    const { teleop, raw, sim, sent, link } = session();
+    link.deliver = false;
+    const pending = teleop.getNavigationMap();
+    const first = { ...sim.handleFrame(sent[0], 0)[0], width: 100_000 };
+    raw.handleTelemetry(JSON.stringify(first));
+    await expect(pending).resolves.toMatchObject({ ok: false });
+    expect((await pending).unreachable).toBeUndefined();
   });
 });
 
@@ -291,6 +403,16 @@ describe("waypoints by pose", () => {
     await expect(teleop.navigateToPose({ x: 0, y: Infinity }, SHA)).rejects.toThrow(/finite/);
     expect(sent).toEqual([]);
   });
+
+  it("refuses what the robot would refuse before it is sent, and wraps headings", async () => {
+    const { teleop, sent } = session();
+    await expect(teleop.navigateToPose({ x: 0, y: 0 }, "abc")).rejects.toThrow(/mapSha256/);
+    await expect(teleop.renameWaypoint("a", "b", "")).rejects.toThrow(/mapSha256/);
+    await expect(teleop.navigateToPose({ x: 20_000, y: 0 }, SHA)).rejects.toThrow(/beyond/);
+    expect(sent).toEqual([]);
+    await teleop.navigateToPose({ x: 1.5, y: 0, yaw: 7 }, SHA);
+    expect(sent[0].yaw).toBeCloseTo(7 - 2 * Math.PI);
+  });
 });
 
 describe("a trip to a point", () => {
@@ -320,6 +442,7 @@ describe("a trip to a point", () => {
       goalPose: { x: 1.5, y: 0, yaw: 1.0 } });
     expect(poses.length).toBeGreaterThan(5);
     expect(poses[0].mapSha256).toBe(SHA);
+    expect(Math.abs(poses[0].receivedAtMs - Date.now())).toBeLessThan(5000);
     expect(poses[0].x).toBeLessThan(0.3);
     expect(poses[poses.length - 1]).toMatchObject({ x: 1.5, y: 0, yaw: 1.0 });
     expect(teleop.latestMapPose()).toMatchObject({ x: 1.5 });
@@ -338,6 +461,20 @@ describe("a trip to a point", () => {
     run(2500);
     expect(statuses[statuses.length - 1]).toMatchObject({
       state: "succeeded", goalId: second.goalId, goalPose: { x: 0.2, y: 1.0 } });
+  });
+
+  it("a goal replaced before anyone waited on it still answers", async () => {
+    const { teleop, run } = session();
+    const first = await teleop.navigateToPose({ x: 1.5, y: 0 }, SHA);
+    const second = await teleop.navigateToPose({ x: 0.2, y: 1.0 }, SHA);
+    // Asked only now, after the new trip's reply overwrote the one-slot cache.
+    await expect(teleop.awaitNavigation(first.goalId!, { timeoutMs: 50 })).resolves
+      .toMatchObject({ state: "canceled", error: "replaced by a new goal" });
+    run(2500);
+    await expect(teleop.awaitNavigation(second.goalId!)).resolves
+      .toMatchObject({ state: "succeeded" });
+    await expect(teleop.awaitNavigation(first.goalId!)).resolves
+      .toMatchObject({ state: "canceled" });
   });
 
   it("refuses a point it cannot place, without moving", async () => {

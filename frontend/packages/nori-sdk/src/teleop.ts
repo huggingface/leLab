@@ -587,7 +587,13 @@ export interface NavigationMapResult {
 
 /** The robot's pose on its saved map (a `map_pose` frame; enable with poseHz). */
 export interface MapPose extends MapPoint {
+  /** The ROBOT's clock. Compare `receivedAtMs` with Date.now() to judge staleness. */
   stamp: RosStamp;
+  /**
+   * When this client received the pose (Date.now()). The robot goes silent when it is
+   * not localized, so a pose a few seconds old is stale: grey it out.
+   */
+  receivedAtMs: number;
   /** The map this pose is on. Draw it only on the map with the same fingerprint. */
   mapSha256: string;
 }
@@ -710,6 +716,12 @@ export interface ImuSample {
 const TERMINAL_NAVIGATION_STATES = new Set<NavigationState>([
   "succeeded", "canceled", "aborted", "failed", "unavailable",
 ]);
+// A start can wait on the robot stopping the trip it replaces, the Nav2 action server and
+// the goal itself (up to 2 s each) before it is acknowledged.
+const START_TIMEOUT_MS = 10_000;
+const AWAIT_NAVIGATION_MS = 300_000;
+// How many finished goals awaitNavigation() can still answer for after the fact.
+const FINISHED_GOALS = 32;
 
 export interface RemoteTeleopOptions {
   // Out-of-band signaling transport (SDP/ICE + room handshake). The fork injects a
@@ -1143,13 +1155,23 @@ export class RemoteTeleop {
     resolve: (s: NavigationStatus) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
-  private mapWaiters = new Map<string, {
+  // goalId -> its terminal status, oldest first. The one-slot navigationStat is overwritten
+  // by the next trip, so a goal that was REPLACED would otherwise be forgotten before
+  // anyone asked awaitNavigation() how it ended.
+  private navigationFinished = new Map<string, NavigationStatus>();
+  // The one map fetch in flight; concurrent getNavigationMap() calls share it. A fetch can
+  // have two requests out (the second after a stall): whichever completes first wins.
+  private mapFetch: {
+    promise: Promise<NavigationMapResult>;
     resolve: (r: NavigationMapResult) => void;
-    assembler: MapChunkAssembler;
+    transfers: Map<string, MapChunkAssembler>;
+    latest: string;
     retry: ReturnType<typeof setInterval> | null;
-    idle: ReturnType<typeof setTimeout>;
-    restart: () => void;
-  }>();
+    idle: ReturnType<typeof setTimeout> | null;
+    total: ReturnType<typeof setTimeout> | null;
+    idleMs: number;
+    attempts: number;
+  } | null = null;
   private mapCache: NavigationMap | null = null;
   private mapPoseStat: MapPose | null = null;
   private sensorStat: SensorStreamStatus | null = null;
@@ -1539,7 +1561,7 @@ export class RemoteTeleop {
 
   navigateToWaypoint(name: string, opts?: { timeoutMs?: number }): Promise<NavigationStatus> {
     return this.navigationRequest(
-      "start", { name, goal_id: this.requestUuid() }, opts?.timeoutMs);
+      "start", { name, goal_id: this.requestUuid() }, opts?.timeoutMs ?? START_TIMEOUT_MS);
   }
 
   // ---- the saved map, waypoints by pose and trips to a point ---------------------------
@@ -1552,20 +1574,38 @@ export class RemoteTeleop {
   // the fingerprint of the map the pose was placed on; the robot refuses it once that is
   // no longer its active map, so fetch the map again and re-place.
 
-  private static finitePose(pose: { x: number; y: number; yaw?: number }): string | null {
+  // Fails here, before anything is sent, on what the robot would refuse anyway: a pose that
+  // is not finite or is beyond the protocol's bounds, or a map fingerprint that is not 64
+  // hex characters.
+  private static finitePose(
+    pose: { x: number; y: number; yaw?: number }, mapSha256: string,
+  ): string | null {
     if (!Number.isFinite(pose.x) || !Number.isFinite(pose.y)) return "x and y must be finite";
+    if (Math.abs(pose.x) > 10_000 || Math.abs(pose.y) > 10_000) {
+      return "x and y are beyond 10000 m";
+    }
     if (pose.yaw !== undefined && !Number.isFinite(pose.yaw)) return "yaw must be finite";
+    if (typeof mapSha256 !== "string" || !/^[0-9a-f]{64}$/.test(mapSha256)) {
+      return "mapSha256 must be the 64-character fingerprint of the map the pose was " +
+        "placed on (NavigationMap.mapSha256)";
+    }
     return null;
+  }
+
+  /** A heading wrapped into (-pi, pi], as the protocol bounds it. */
+  private static wrapYaw(yaw: number): number {
+    return Math.atan2(Math.sin(yaw), Math.cos(yaw));
   }
 
   /** Save a waypoint at a pose on the map (not where the robot stands). */
   rememberWaypointAt(
     name: string, pose: MapPoint, mapSha256: string, opts?: { timeoutMs?: number },
   ): Promise<NavigationStatus> {
-    const bad = RemoteTeleop.finitePose(pose);
+    const bad = RemoteTeleop.finitePose(pose, mapSha256);
     if (bad) return Promise.reject(new Error(`rememberWaypointAt: ${bad}`));
     return this.navigationRequest("remember_waypoint_at", {
-      name, x: pose.x, y: pose.y, yaw: pose.yaw, map_sha256: mapSha256,
+      name, x: pose.x, y: pose.y, yaw: RemoteTeleop.wrapYaw(pose.yaw),
+      map_sha256: mapSha256,
     }, opts?.timeoutMs, "navigation_map");
   }
 
@@ -1574,10 +1614,11 @@ export class RemoteTeleop {
     name: string, pose: MapPoint, mapSha256: string,
     opts?: { timeoutMs?: number; expectedSavedAtUnix?: number },
   ): Promise<NavigationStatus> {
-    const bad = RemoteTeleop.finitePose(pose);
+    const bad = RemoteTeleop.finitePose(pose, mapSha256);
     if (bad) return Promise.reject(new Error(`moveWaypoint: ${bad}`));
     return this.navigationRequest("move_waypoint", {
-      name, x: pose.x, y: pose.y, yaw: pose.yaw, map_sha256: mapSha256,
+      name, x: pose.x, y: pose.y, yaw: RemoteTeleop.wrapYaw(pose.yaw),
+      map_sha256: mapSha256,
       ...(opts?.expectedSavedAtUnix !== undefined
         ? { expected_saved_at_unix: opts.expectedSavedAtUnix } : {}),
     }, opts?.timeoutMs, "navigation_map");
@@ -1588,6 +1629,8 @@ export class RemoteTeleop {
     name: string, newName: string, mapSha256: string,
     opts?: { timeoutMs?: number; expectedSavedAtUnix?: number },
   ): Promise<NavigationStatus> {
+    const bad = RemoteTeleop.finitePose({ x: 0, y: 0 }, mapSha256);
+    if (bad) return Promise.reject(new Error(`renameWaypoint: ${bad}`));
     return this.navigationRequest("rename_waypoint", {
       name, new_name: newName, map_sha256: mapSha256,
       ...(opts?.expectedSavedAtUnix !== undefined
@@ -1598,30 +1641,45 @@ export class RemoteTeleop {
   /**
    * Drive to a point on the saved map. This MOVES THE ROBOT: it is the same trip as
    * navigateToWaypoint() in every other respect (await it with awaitNavigation(goalId),
-   * stop it with cancelNavigation()). Without `yaw` the robot ends facing the way it
-   * travelled. Calling it again while your own trip is running replaces that trip: the
-   * old goal ends "canceled" with error "replaced by a new goal".
+   * stop it with cancelNavigation()). The reply's `state` is usually "starting" or
+   * "preparing", and a robot whose navigation was not running can stay in "preparing" for
+   * one to three minutes before it moves.
+   *
+   * Without `yaw` the robot ends facing the way it travelled, and the reply's
+   * `goalPose.yaw` is a placeholder until the goal is actually sent.
+   *
+   * Calling it again while your own trip is running replaces that trip: the old goal ends
+   * "canceled" with error "replaced by a new goal". The robot can also refuse the
+   * replacement ("try again in a moment") while the earlier trip is still starting or
+   * being canceled, and that reply describes the EARLIER trip: check `ok` before using
+   * its `goalId`.
    */
   navigateToPose(
     pose: { x: number; y: number; yaw?: number }, mapSha256: string,
     opts?: { timeoutMs?: number },
   ): Promise<NavigationStatus> {
-    const bad = RemoteTeleop.finitePose(pose);
+    const bad = RemoteTeleop.finitePose(pose, mapSha256);
     if (bad) return Promise.reject(new Error(`navigateToPose: ${bad}`));
     return this.navigationRequest("start_pose", {
-      x: pose.x, y: pose.y, ...(pose.yaw !== undefined ? { yaw: pose.yaw } : {}),
+      x: pose.x, y: pose.y,
+      ...(pose.yaw !== undefined ? { yaw: RemoteTeleop.wrapYaw(pose.yaw) } : {}),
       map_sha256: mapSha256, goal_id: this.requestUuid(),
-    }, opts?.timeoutMs, "navigation_goal_pose");
+    }, opts?.timeoutMs ?? START_TIMEOUT_MS, "navigation_goal_pose");
   }
 
   /**
    * Fetch the robot's active saved map. It arrives in small chunks and is rebuilt here;
    * never rejects once sent (a failure resolves `ok: false`). The last map fetched is
-   * cached: pass `mapSha256` (from any NavigationStatus) to get it back without asking
-   * the robot when it is still the active one.
+   * cached: pass `mapSha256` (every NavigationStatus carries the active map's) to get it
+   * back without asking the robot when it is still that map. Calls made while a fetch is
+   * in flight share it.
+   *
+   * `timeoutMs` bounds the whole fetch (default 60 s). `idleTimeoutMs` is how long the
+   * link may stay silent, with no NEW chunk, before the map is asked for once more
+   * (default 5 s); an earlier request that then comes back to life still counts.
    */
   getNavigationMap(
-    opts?: { timeoutMs?: number; mapSha256?: string },
+    opts?: { timeoutMs?: number; idleTimeoutMs?: number; mapSha256?: string },
   ): Promise<NavigationMapResult> {
     if (supportsCapability(this.ackInfo, "navigation_map") === false) {
       return Promise.reject(new Error(
@@ -1630,47 +1688,64 @@ export class RemoteTeleop {
     if (opts?.mapSha256 && this.mapCache?.mapSha256 === opts.mapSha256) {
       return Promise.resolve({ ok: true, map: this.mapCache });
     }
-    const idleMs = opts?.timeoutMs ?? 5000;
-    return new Promise<NavigationMapResult>((resolve) => {
-      let attempts = 0;
-      const request = () => {
-        attempts += 1;
-        const requestId = this.requestUuid();
-        const frame = { type: "navigation", request_id: requestId, action: "get_map" };
-        const fail = (error: string) => {
-          const waiter = this.mapWaiters.get(requestId);
-          if (!waiter) return;
-          if (waiter.retry) clearInterval(waiter.retry);
-          clearTimeout(waiter.idle);
-          this.mapWaiters.delete(requestId);
-          // The channel is reliable, so silence means the request or the link was
-          // lost. One fresh request (a new id: the robot answers each id once).
-          if (attempts < 2) request();
-          else resolve({ ok: false, unreachable: true, error });
-        };
-        const idle = () => setTimeout(
-          () => fail(`navigation get_map: nothing arrived in ${idleMs}ms`), idleMs);
-        this.mapWaiters.set(requestId, {
-          resolve,
-          assembler: new MapChunkAssembler(),
-          // Retried under the SAME id until the first reply lands; the robot ignores
-          // the repeats.
-          retry: setInterval(() => { this.dcSend(frame); }, 750),
-          idle: idle(),
-          restart: () => {
-            const waiter = this.mapWaiters.get(requestId);
-            if (!waiter) return;
-            clearTimeout(waiter.idle);
-            waiter.idle = idle();
-          },
-        });
-        if (!this.dcSend(frame)) {
-          attempts = 2;
-          fail("navigation control channel is not open");
-        }
-      };
-      request();
-    });
+    if (this.mapFetch) return this.mapFetch.promise;
+    const totalMs = opts?.timeoutMs ?? 60_000;
+    let resolve!: (r: NavigationMapResult) => void;
+    const promise = new Promise<NavigationMapResult>((r) => { resolve = r; });
+    const fetch: NonNullable<RemoteTeleop["mapFetch"]> = {
+      promise, resolve, transfers: new Map(), latest: "", retry: null, idle: null,
+      total: null, idleMs: opts?.idleTimeoutMs ?? 5000, attempts: 0,
+    };
+    this.mapFetch = fetch;
+    fetch.total = setTimeout(() => {
+      this.finishMapFetch(fetch, { ok: false, unreachable: true,
+        error: `navigation get_map: not complete after ${totalMs}ms` });
+    }, totalMs);
+    this.requestMap(fetch);
+    return promise;
+  }
+
+  private requestMap(fetch: NonNullable<RemoteTeleop["mapFetch"]>): void {
+    fetch.attempts += 1;
+    const requestId = this.requestUuid();
+    const frame = { type: "navigation", request_id: requestId, action: "get_map" };
+    fetch.transfers.set(requestId, new MapChunkAssembler());
+    fetch.latest = requestId;
+    if (fetch.retry) clearInterval(fetch.retry);
+    // Re-sent under the SAME id until its first chunk lands; the robot ignores repeats.
+    fetch.retry = setInterval(() => { this.dcSend(frame); }, 750);
+    this.armMapIdle(fetch);
+    if (!this.dcSend(frame)) {
+      this.finishMapFetch(fetch, { ok: false, unreachable: true,
+        error: "navigation control channel is not open" });
+    }
+  }
+
+  private armMapIdle(fetch: NonNullable<RemoteTeleop["mapFetch"]>): void {
+    if (fetch.idle) clearTimeout(fetch.idle);
+    fetch.idle = setTimeout(() => {
+      if (this.mapFetch !== fetch) return;
+      // The channel is reliable, so silence means the request or the link was lost. Ask
+      // once more under a new id (the robot answers each id once). The first request
+      // stays registered: if its chunks resume, it can still finish the fetch.
+      if (fetch.attempts < 2) this.requestMap(fetch);
+      else {
+        this.finishMapFetch(fetch, { ok: false, unreachable: true,
+          error: `navigation get_map: nothing new arrived in ${fetch.idleMs}ms, twice` });
+      }
+    }, fetch.idleMs);
+  }
+
+  private finishMapFetch(
+    fetch: NonNullable<RemoteTeleop["mapFetch"]>, result: NavigationMapResult,
+  ): void {
+    if (this.mapFetch !== fetch) return;
+    this.mapFetch = null;
+    if (fetch.retry) clearInterval(fetch.retry);
+    if (fetch.idle) clearTimeout(fetch.idle);
+    if (fetch.total) clearTimeout(fetch.total);
+    if (result.ok && result.map) this.mapCache = result.map;
+    fetch.resolve(result);
   }
 
   /** The last map getNavigationMap() rebuilt, if any. */
@@ -1698,11 +1773,17 @@ export class RemoteTeleop {
     goalId: string,
     opts?: { timeoutMs?: number },
   ): Promise<NavigationStatus> {
+    // A goal that already finished answers at once, including one that was replaced by
+    // a newer start before this was called.
+    const finished = this.navigationFinished.get(goalId);
+    if (finished) return Promise.resolve(finished);
     const current = this.navigationStat;
     if (current?.goalId === goalId && TERMINAL_NAVIGATION_STATES.has(current.state)) {
       return Promise.resolve(current);
     }
-    const timeoutMs = opts?.timeoutMs ?? 120_000;
+    // Getting ready (starting navigation, finding itself on the map) can take the robot
+    // one to three minutes before a trip even begins to move.
+    const timeoutMs = opts?.timeoutMs ?? AWAIT_NAVIGATION_MS;
     return new Promise<NavigationStatus>((resolve) => {
       const previous = this.navigationGoalWaiters.get(goalId);
       if (previous) {
@@ -2536,12 +2617,11 @@ export class RemoteTeleop {
         requestId, "sensor stream session closed"));
     }
     this.sensorWaiters.clear();
-    for (const waiter of [...this.mapWaiters.values()]) {
-      if (waiter.retry) clearInterval(waiter.retry);
-      clearTimeout(waiter.idle);
-      waiter.resolve({ ok: false, unreachable: true, error: "navigation session closed" });
+    if (this.mapFetch) {
+      this.finishMapFetch(this.mapFetch, {
+        ok: false, unreachable: true, error: "navigation session closed" });
     }
-    this.mapWaiters.clear();
+    this.navigationFinished.clear();
     this.mapCache = null;
     this.mapPoseStat = null;
     this.navigationStat = null;
@@ -3104,16 +3184,16 @@ export class RemoteTeleop {
       status.goalPose = { x: goal.x, y: goal.y, yaw: goal.yaw };
     }
 
-    if (status.requestId) {
-      // A get_map the robot refused answers with a status, not chunks.
-      const mapWaiter = this.mapWaiters.get(status.requestId);
-      if (mapWaiter) {
-        if (mapWaiter.retry) clearInterval(mapWaiter.retry);
-        clearTimeout(mapWaiter.idle);
-        this.mapWaiters.delete(status.requestId);
-        mapWaiter.resolve({ ok: false, error: status.error ?? "the map is unavailable" });
-        return;
-      }
+    if (status.requestId && this.mapFetch?.transfers.has(status.requestId)) {
+      // A get_map the robot refused answers with a status, not chunks. It is the reply
+      // to that request, not a navigation event.
+      this.finishMapFetch(this.mapFetch, {
+        ok: false, error: status.error ?? "the map is unavailable" });
+      return;
+    }
+    // The robot switched maps: the cached image is of a map that is no longer active.
+    if (status.mapSha256 && this.mapCache && this.mapCache.mapSha256 !== status.mapSha256) {
+      this.mapCache = null;
     }
 
     if (status.requestId) {
@@ -3135,6 +3215,13 @@ export class RemoteTeleop {
       this.o.onNavigationStatus?.(status);
     }
     if (status.goalId && TERMINAL_NAVIGATION_STATES.has(status.state)) {
+      this.navigationFinished.delete(status.goalId);
+      this.navigationFinished.set(status.goalId, status);
+      while (this.navigationFinished.size > FINISHED_GOALS) {
+        const oldest = this.navigationFinished.keys().next();
+        if (oldest.done) break;
+        this.navigationFinished.delete(oldest.value);
+      }
       const waiter = this.navigationGoalWaiters.get(status.goalId);
       if (waiter) {
         clearTimeout(waiter.timer);
@@ -3158,28 +3245,34 @@ export class RemoteTeleop {
   }
 
   private ingestNavigationMap(m: Record<string, unknown>) {
-    if (typeof m.request_id !== "string") return;
-    const waiter = this.mapWaiters.get(m.request_id);
-    if (!waiter) return;                       // a request this client gave up on
-    if (waiter.retry) { clearInterval(waiter.retry); waiter.retry = null; }
-    const outcome = waiter.assembler.add(m);
-    if (outcome === null) { waiter.restart(); return; }
-    clearTimeout(waiter.idle);
-    this.mapWaiters.delete(m.request_id);
-    if (outcome instanceof Error) {
-      waiter.resolve({ ok: false, error: outcome.message });
-      return;
+    const fetch = this.mapFetch;
+    if (!fetch || typeof m.request_id !== "string") return;
+    const assembler = fetch.transfers.get(m.request_id);
+    if (!assembler) return;                    // a request this client gave up on
+    if (m.request_id === fetch.latest && fetch.retry) {
+      clearInterval(fetch.retry);              // it was delivered: stop re-sending it
+      fetch.retry = null;
     }
-    this.mapCache = outcome;
-    waiter.resolve({ ok: true, map: outcome });
+    const before = assembler.received;
+    const outcome = assembler.add(m);
+    if (outcome instanceof Error) {
+      this.finishMapFetch(fetch, { ok: false, error: outcome.message });
+    } else if (outcome) {
+      this.finishMapFetch(fetch, { ok: true, map: outcome });
+    } else if (assembler.received > before) {
+      // Only a NEW chunk is progress: a repeat must not keep a stalled fetch alive.
+      this.armMapIdle(fetch);
+    }
   }
 
   private ingestMapPose(m: Record<string, unknown>) {
     if (typeof m.x !== "number" || typeof m.y !== "number" || typeof m.yaw !== "number" ||
         typeof m.map_sha256 !== "string") return;
+    if (!Number.isFinite(m.x) || !Number.isFinite(m.y) || !Number.isFinite(m.yaw) ||
+        !m.map_sha256) return;
     const pose: MapPose = {
       stamp: this.sensorStamp(m.stamp), mapSha256: m.map_sha256,
-      x: m.x, y: m.y, yaw: m.yaw,
+      x: m.x, y: m.y, yaw: m.yaw, receivedAtMs: Date.now(),
     };
     this.mapPoseStat = pose;
     this.o.onMapPose?.(pose);
