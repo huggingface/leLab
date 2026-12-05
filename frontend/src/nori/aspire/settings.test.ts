@@ -105,66 +105,42 @@ describe("agent settings", () => {
   });
 });
 
-describe("model-built harnesses", () => {
-  it("copies the full local record and keeps deleted harnesses out of later task polls", async () => {
-    const { copyHarness, deleteHarness, listHarnesses, saveHarness } = await import("./harnesses");
+describe("robot harnesses", () => {
+  const model = "gpt-6.2-astra";
+  const snapshot = { version: 1 as const, interface: "codex-toolbox-v1" as const, model, revision: 3,
+    tools: [{ name: "arm", description: "arm.py", source: "def lift(): return 1" }] };
+  const entry = { id: "old", label: "Pick", snapshot };
+
+  it("keeps browser exports available for transfer under their original account, model and interface", async () => {
+    const { legacyHarnesses, removeLegacyHarness } = await import("./harnesses");
     const storage = Object.create({
-      getItem(this: Record<string, string>, key: string) { return this[key] ?? null; },
-      setItem(this: Record<string, string>, key: string, value: string) { this[key] = value; },
+      getItem(this: Record<string, string>, k: string) { return this[k] ?? null; },
+      setItem(this: Record<string, string>, k: string, v: string) { this[k] = v; },
     });
-    const writeText = vi.fn().mockResolvedValue(undefined);
+    storage[`nori:agent-harness:alice:${model}:old`] = JSON.stringify(entry);
     vi.stubGlobal("localStorage", storage);
-    vi.stubGlobal("window", new EventTarget());
-    vi.stubGlobal("navigator", { clipboard: { writeText } });
     try {
-      const id = "test-run";
-      const snapshot = { version: 1 as const, interface: "codex-toolbox-v1" as const, model: "gpt-6.2-astra",
-        revision: 3, tools: [{ name: "arm", description: "arm.py", source: "def lift():\n    return 1\n" }] };
-      for (const owner of ["alice", "bob"]) saveHarness(owner, id, "Pick", snapshot);
-      await copyHarness("alice", snapshot.model, id);
-      expect(JSON.parse(writeText.mock.calls[0][0])).toEqual({ id, label: "Pick", snapshot });
-      deleteHarness("alice", snapshot.model, id);
-      saveHarness("alice", id, "Pick", { ...snapshot, revision: 4 });
-      expect(listHarnesses("alice", snapshot.model, "codex")).toEqual([]);
-      expect(listHarnesses("bob", snapshot.model, "codex")).toHaveLength(1);
-      await expect(copyHarness("alice", snapshot.model, id)).rejects.toThrow("unavailable");
+      expect(legacyHarnesses("alice", model, "codex")).toEqual([entry]);
+      expect(legacyHarnesses("alice", model, "authored")).toEqual([]);
+      expect(legacyHarnesses("bob", model, "codex")).toEqual([]);
+      expect(legacyHarnesses("alice", DEFAULT_SETTINGS.model, "codex")).toEqual([]);
+      removeLegacyHarness("alice", model, entry.id);
+      expect(legacyHarnesses("alice", model, "codex")).toEqual([]);
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it("loads a specific local run only for its account and model", async () => {
-    const { saveHarness, listHarnesses } = await import("./harnesses");
-    const storage = Object.create({
-      getItem(this: Record<string, string>, key: string) { return this[key] ?? null; },
-      setItem(this: Record<string, string>, key: string, value: string) { this[key] = value; },
-    });
-    vi.stubGlobal("localStorage", storage);
-    vi.stubGlobal("window", new EventTarget());
-    try {
-      const settings = { ...DEFAULT_SETTINGS, model: "gpt-6.2-astra", effort: "xhigh", harness: "authored" } as const;
-      const tool = { name: "offset", description: "Apply offset", source: "return args['x'] + 1" };
-      const snapshot = { version: 1, model: settings.model, revision: 2, tools: [tool] } as const;
-      const saved = { ...snapshot, tools: [...snapshot.tools] };
-      saveHarness("alice", "first", "Pick", saved);
-      saveHarness("alice", "second", "Place", { ...saved, interface: "robot-sdk-v1" });
-      saveHarness("alice", "first", "Pick", { ...saved, revision: 1 });
-      const codex = { ...saved, interface: "codex-toolbox-v1" } as const;
-      saveHarness("alice", "third", "Codex run", codex);
-      expect(listHarnesses("alice", settings.model, "codex").map(h => h.id)).toEqual(["third"]);
-      expect(taskFields({ ...settings, harness: "codex" }, codex).constraints.saved_harness).toEqual(codex);
-      expect(() => taskFields(settings, codex)).toThrow();
-      const all = listHarnesses("alice", settings.model);
-      expect(all.map((h) => h.id)).toEqual(["first", "second"]);
-      expect(taskFields(settings, all[1].snapshot).constraints.saved_harness).toMatchObject({ interface: "robot-sdk-v1" });
-      expect(listHarnesses("bob", settings.model)).toEqual([]);
-      expect(listHarnesses("alice", DEFAULT_SETTINGS.model)).toEqual([]);
-      expect(taskFields(settings, all[0].snapshot).constraints).toMatchObject({
-        model: settings.model, reasoning_effort: "xhigh", harness: "authored", saved_harness: saved,
-      });
-      expect(taskFields(settings).constraints).toMatchObject({ harness: "authored", primitives: "authored" });
-      expect(taskFields(settings, all[0].snapshot).constraints.primitives).toBe("authored");
-      expect(taskFields(settings).constraints).not.toHaveProperty("saved_harness");
-      expect(() => taskFields(DEFAULT_SETTINGS, saved)).toThrow();
-    } finally { vi.unstubAllGlobals(); }
+  it("imports the full toolbox as a new ID and starts with its saved snapshot", async () => {
+    const { parseCodexImport } = await import("./harnesses");
+    const imported = parseCodexImport(model, JSON.stringify(entry));
+    expect(imported.id).not.toEqual(entry.id);
+    expect(imported.snapshot).toEqual(snapshot);
+    expect(() => parseCodexImport("another-model", JSON.stringify(entry))).toThrow();
+    const settings = { ...DEFAULT_SETTINGS, model, harness: "codex" } as const;
+    expect(taskFields(settings, imported.snapshot).constraints.saved_harness).toEqual(snapshot);
+    expect(() => taskFields({ ...settings, harness: "authored" }, imported.snapshot)).toThrow();
+    const authored = { ...snapshot, interface: "robot-sdk-v1" as const };
+    expect(taskFields({ ...settings, harness: "authored" }, authored).constraints.saved_harness).toEqual(authored);
+    expect(() => taskFields(DEFAULT_SETTINGS, authored)).toThrow();
   });
 });
 
@@ -181,7 +157,7 @@ it("keeps the Codex runtime separate from its billable model and preserves the t
 
 it("uses the hosted harness on resume and only offers a starting toolbox for a fresh iteration", () => {
   const settings = { ...DEFAULT_SETTINGS, ...iterationSettings(DEFAULT_SETTINGS) };
-  const props = { settings, owner: "user", selected: "older-local-pick", tune: vi.fn(), onSelect: vi.fn() };
+  const props = { settings, owner: "user", selected: "", tune: vi.fn(), onSelect: vi.fn() };
   const fresh = renderToStaticMarkup(createElement(HarnessSettings, props));
   expect(fresh).toContain("starting harness (optional)");
   expect(fresh).toContain("Start with an empty toolbox");

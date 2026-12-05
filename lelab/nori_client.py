@@ -579,6 +579,15 @@ class NoriClient:
         """The executor stops the robot first, then the task ends `cancelled`."""
         return self._request("POST", f"{self.aspire_tasks}/{task_id}/cancel", json={"reason": reason})
 
+    def aspire_harnesses(self, robot: str, *, model: str):
+        from urllib.parse import quote
+        return self._request("GET", f"{API}/aspire/robots/{quote(robot, safe='')}/harnesses", params={"model": model})
+
+    def aspire_harness(self, robot: str, hid: str, method="GET", body=None):
+        from urllib.parse import quote
+        path = f"{API}/aspire/robots/{quote(robot, safe='')}/harnesses/{quote(hid, safe='')}"
+        return self._request(method, path, json=body)
+
     def aspire_robot_notes(self, robot: str) -> dict[str, Any]:
         """What the agent has learned on this robot (its memory), with promotable + lint."""
         return self._request("GET", f"{API}/aspire/robots/{robot}/notes")

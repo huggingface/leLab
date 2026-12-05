@@ -7,7 +7,7 @@
 // `frame` events. Events are polled as JSON rather than streamed as SSE so one code path works
 // through the proxy and directly.
 
-import type { HarnessSnapshot } from "./harnesses";
+import type { HarnessSnapshot, HarnessSummary, SavedHarness } from "./harnesses";
 import { noriRequest } from "@/nori/api/client";
 import { ApiError, type Fetcher } from "@/lib/apiClient";
 
@@ -84,7 +84,17 @@ export class RobotBusyError extends Error {
 export function aspireApi(baseUrl: string, fetcher: Fetcher) {
   const req = <T,>(path: string, opts: Parameters<typeof noriRequest>[3] = {}) =>
     noriRequest<T>(baseUrl, fetcher, path, opts);
+  const library = (robot: string) => `/nori/aspire/robots/${encodeURIComponent(robot)}/harnesses`;
   return {
+    harnesses: (robot: string, model: string) =>
+      req<HarnessSummary[]>(`${library(robot)}?model=${encodeURIComponent(model)}`),
+    harness: (robot: string, id: string) => req<SavedHarness>(`${library(robot)}/${encodeURIComponent(id)}`),
+    importHarness: (robot: string, entry: SavedHarness) =>
+      req<{ id: string }>(`${library(robot)}/${encodeURIComponent(entry.id)}`, {
+        method: "PUT", body: { label: entry.label, snapshot: entry.snapshot }, action: "Save harness on robot",
+      }),
+    deleteHarness: (robot: string, id: string) =>
+      req<{ ok: boolean }>(`${library(robot)}/${encodeURIComponent(id)}`, { method: "DELETE", action: "Delete harness" }),
     async start(body: StartBody): Promise<{ task_id: string; status: TaskStatus }> {
       try {
         return await req<{ task_id: string; status: TaskStatus }>("/nori/aspire/tasks", {

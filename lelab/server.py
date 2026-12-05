@@ -2101,6 +2101,24 @@ class NoriAspireEntryActionBody(BaseModel):
     text: str | None = None
 
 
+@app.get("/nori/aspire/robots/{robot}/harnesses")
+def nori_aspire_harnesses(robot: str, model: str, request: Request):
+    client = _nori_client(request)
+    return _nori_proxy(lambda: client.aspire_harnesses(robot, model=model))
+
+
+@app.api_route("/nori/aspire/robots/{robot}/harnesses/{hid}", methods=["GET", "DELETE"])
+def nori_aspire_harness(robot: str, hid: str, request: Request):
+    client = _nori_client(request)
+    return _nori_proxy(lambda: client.aspire_harness(robot, hid, request.method))
+
+
+@app.put("/nori/aspire/robots/{robot}/harnesses/{hid}")
+def nori_aspire_import_harness(robot: str, hid: str, body: dict, request: Request):
+    client = _nori_client(request)
+    return _nori_proxy(lambda: client.aspire_harness(robot, hid, "PUT", body))
+
+
 @app.get("/nori/aspire/robots/{robot}/notes")
 def nori_aspire_robot_notes(robot: str, request: Request):
     """The agent's memory for a robot (the Agent page's card under the transcript)."""

@@ -34,7 +34,6 @@ import { CONTINUE_S, DEPTH_MODELS, LLM_CALLS, SECONDS, iterationSettings, loadGo
 import { TuneSlider } from "@/nori/remote/TuneSlider";
 import { useAgentTask } from "@/nori/aspire/AgentTaskContext";
 import { HarnessSettings } from "@/nori/aspire/HarnessSettings";
-import { listHarnesses, rememberHarnessTask } from "@/nori/aspire/harnesses";
 import { RobotMemory } from "@/nori/aspire/RobotMemory";
 
 const EVENTS_MS = 1500;     // transcript poll
@@ -306,9 +305,9 @@ const Agent = () => {
   const [showSettings, setShowSettings] = useState(true);
   const tune = (patch: Partial<AgentSettings>) => setSettings((s) => { const n = { ...s, ...patch }; saveSettings(n); return n; });
   const badTable = parseTableZ(settings.tableZ) === "invalid";
-  const { taskId, track, harnessError } = useAgentTask();
+  const { taskId, track } = useAgentTask();
   const [selectedHarness, setSelectedHarness] = useState("");
-  useEffect(() => setSelectedHarness(""), [customer?.id]);
+  useEffect(() => setSelectedHarness(""), [customer?.id, robot]);
   const [record, setRecord] = useState<TaskRecord | null>(null);
   const [events, setEvents] = useState<TaskEvent[]>([]);
   const [answer, setAnswer] = useState("");
@@ -421,8 +420,8 @@ const Agent = () => {
     note(`start requested on ${robot}`);
     try {
       const saved = !resumeFrom && selectedHarness && customer && settings.harness !== "nori"
-        ? listHarnesses(customer.id, settings.model, settings.harness).find((h) => h.id === selectedHarness) : undefined;
-      if (!resumeFrom && selectedHarness && !saved) throw new Error("This local harness is unavailable. Choose another harness.");
+        ? await api.harness(robot, selectedHarness) : undefined;
+      if (!resumeFrom && selectedHarness && !saved) throw new Error("This robot harness is unavailable. Choose another harness.");
       const fields = taskFields(settings, saved?.snapshot, resumeFrom);
       await yieldRobot();
       const r = await api.start({
@@ -432,10 +431,6 @@ const Agent = () => {
       });
       attach(r.task_id, fields.constraints.operator_presence === true);
       setResumeId("");
-      if (settings.harness !== "nori" && customer) {
-        try { rememberHarnessTask(customer.id, r.task_id); }
-        catch { setError("Local storage is unavailable. Keep this tab open to save the harness when storage is available."); }
-      }
     } catch (e) {
       note(`start failed: ${friendlyErrorMessage(e)}`);
       if (e instanceof RobotBusyError) {
@@ -565,7 +560,7 @@ const Agent = () => {
                       </label>
                     </>}
                   </div>
-                  <HarnessSettings settings={settings} tune={tune} owner={customer?.id}
+                  <HarnessSettings settings={settings} tune={tune} owner={customer?.id} robot={robot} api={api}
                     selected={selectedHarness} onSelect={setSelectedHarness}
                     hostedHarness={!!resumeFrom || (active && record?.constraints?.harness === "codex-iteration-loop")} />
                   <TuneSlider label="robot speed" value={settings.speed} min={SPEED.min} max={SPEED.max}
@@ -690,8 +685,8 @@ const Agent = () => {
                 ))}
               </div>
             )}
-            {(error || harnessError) && (
-              <div className="rounded-md border border-nori-hb4442e/40 bg-nori-hfbecea p-3 text-[11px] text-nori-h8a2f20 shadow-sm">{error || harnessError}</div>
+            {error && (
+              <div className="rounded-md border border-nori-hb4442e/40 bg-nori-hfbecea p-3 text-[11px] text-nori-h8a2f20 shadow-sm">{error}</div>
             )}
             {yieldedNote && (
               <div className="rounded-md border border-nori-hd98b3d/50 bg-nori-hfdf3e6 p-3 text-[11px] text-nori-hb06a1c shadow-sm">{yieldedNote}</div>
