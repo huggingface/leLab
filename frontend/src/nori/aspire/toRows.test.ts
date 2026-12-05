@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { groupRows, isAtBottom, pendingComments, toLogLines, toRows } from "@/nori/pages/agent";
+import { iterationReviewDetails } from "./iterationReviews";
 import type { TaskEvent } from "@/nori/aspire/api";
 
 const ev = (n: number, type: string, rest: Record<string, unknown> = {}): TaskEvent => ({ n, type, ...rest });
@@ -17,6 +18,75 @@ describe("toRows", () => {
     expect(rows[2]).toMatchObject({ text: "Codex · exec_command read_frame" });
     expect(rows[4]).toMatchObject({ text: expect.stringContaining("Use a fresh frame.") });
     expect(rows[5]).toMatchObject({ text: "Reviewed 1 of 1 attempts. Latest verdict: failure." });
+  });
+
+  it("shows each hypothesis with all its applied and unapplied decisions on the matching review", () => {
+    const reviews = iterationReviewDetails(`# Harness changelog
+
+## Attempt 1 · failure
+
+Task ID \`task/1\` · elapsed seconds: 42 · revision 3 → 4
+
+Prioritize repeatable task success.
+
+Codex post-verdict report:
+
+1. Test a shorter carry and a new camera.
+2. Try another grasp.
+
+Only the carry change is ready.
+
+- H1 · short carry · write \`carry\` · Split the carry into two moves.
+- H1 · short carry · revert \`observe\` from revision 2 · Restore the intermediate frame.
+
+Unapplied proposals
+
+- H1 · camera · Test a second camera separately.
+- H2 · grasp · Collect more grasp evidence.
+
+## Attempt 2 · success
+
+Task ID \`task/2\` · elapsed seconds: 35 · revision 4 → 4
+
+Reduce elapsed time while preserving success.
+
+Post-verdict transcript report (evaluator client):
+
+1. Reuse the last frame.
+
+Check capture times first.
+
+- No harness changes.
+
+Unapplied proposals
+
+- H1 · frame timing · Measure the age of the frame.
+
+## Attempt 3 · success
+
+Task ID \`task/3\` · evaluator review pending.
+`);
+    const events = [
+      ev(3, "iteration_review", { attempt: 1, revision: 4, label: "failure", reason: "Only the carry change is ready." }),
+      ev(7, "iteration_review", { attempt: 2, revision: 4, label: "success", reason: "Check capture times first." }),
+    ];
+    const rows = toRows("carry", events, reviews);
+    expect(rows.slice(1)).toEqual([
+      { kind: "info", text: [
+        "Evaluator · attempt 1 · failure · revision 4. Only the carry change is ready.", "",
+        "H1 · Test a shorter carry and a new camera.",
+        "  Applied · short carry · write `carry` · Split the carry into two moves.",
+        "  Applied · short carry · revert `observe` from revision 2 · Restore the intermediate frame.",
+        "  Unapplied · camera · Test a second camera separately.", "",
+        "H2 · Try another grasp.", "  Unapplied · grasp · Collect more grasp evidence.",
+      ].join("\n") },
+      { kind: "info", text: [
+        "Evaluator · attempt 2 · success · revision 4. Check capture times first.", "",
+        "H1 · Reuse the last frame.", "  Unapplied · frame timing · Measure the age of the frame.", "",
+        "No harness changes.",
+      ].join("\n") },
+    ]);
+    expect(reviews.has(3)).toBe(false);
   });
 
   it("renders the executor's event stream as a transcript, pairing step_start with its step", () => {

@@ -15,6 +15,7 @@
 //                the check-ins stop, so closing the tab stops the robot within a few seconds.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type UIEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -35,6 +36,7 @@ import { TuneSlider } from "@/nori/remote/TuneSlider";
 import { useAgentTask } from "@/nori/aspire/AgentTaskContext";
 import { HarnessSettings } from "@/nori/aspire/HarnessSettings";
 import { listHarnesses, rememberHarnessTask } from "@/nori/aspire/harnesses";
+import { HARNESS_CHANGELOG, iterationReviewDetails } from "@/nori/aspire/iterationReviews";
 import { RobotMemory } from "@/nori/aspire/RobotMemory";
 
 const EVENTS_MS = 1500;     // transcript poll
@@ -128,7 +130,7 @@ export function pendingComments(sent: string[], events: TaskEvent[]): string[] {
   });
 }
 
-export function toRows(instruction: string, events: TaskEvent[]): Row[] {
+export function toRows(instruction: string, events: TaskEvent[], reviews?: ReadonlyMap<number, string>): Row[] {
   const rows: Row[] = [{ kind: "goal", text: instruction }];
   const pending: number[] = [];                                  // indexes of unresolved call rows
   const str = (v: unknown, n = 300) => (v == null ? "" : String(v)).slice(0, n);
@@ -156,9 +158,12 @@ export function toRows(instruction: string, events: TaskEvent[]): Row[] {
       case "iteration_phase_end":
         rows.push({ kind: "info", text: `${str(e.phase)} ${str(e.status)} · ${str(e.reason ?? e.summary ?? "", 600)}` });
         break;
-      case "iteration_review":
-        rows.push({ kind: "info", text: `Evaluator · attempt ${str(e.attempt)} · ${str(e.label)} · revision ${str(e.revision)}. ${str(e.reason, 600)}` });
+      case "iteration_review": {
+        const summary = `Evaluator · attempt ${str(e.attempt)} · ${str(e.label)} · revision ${str(e.revision)}. ${str(e.reason, 600)}`;
+        const details = reviews?.get(Number(e.attempt));
+        rows.push({ kind: "info", text: details ? `${summary}\n\n${details}` : summary });
         break;
+      }
       case "training_started":
         rows.push({ kind: "info", text: `Training attempt ${str(e.index)}` });
         break;
@@ -335,7 +340,17 @@ const Agent = () => {
   const status = record?.status ?? null;
   const active = !!taskId && status !== null && !TERMINAL.has(status);
   const ended = status !== null && TERMINAL.has(status);
-  const rows = useMemo(() => toRows(record?.instruction ?? goal, events), [record?.instruction, goal, events]);
+  const latestReview = useMemo(() => events.reduce((last, e) => e.type === "iteration_review" ? e.n : last, -1), [events]);
+  const hasChangelog = record?.task_id === taskId && record?.iteration_files?.includes(HARNESS_CHANGELOG);
+  const { data: reviews, refetch: refreshReviews } = useQuery({
+    queryKey: ["harness-review-transcript", baseUrl, customer?.id, taskId],
+    queryFn: async () => iterationReviewDetails((await api.iterationFile(taskId!, HARNESS_CHANGELOG)).content),
+    enabled: false,
+  });
+  useEffect(() => {
+    if (taskId && hasChangelog && latestReview >= 0) void refreshReviews();
+  }, [baseUrl, customer?.id, taskId, hasChangelog, latestReview, refreshReviews]);
+  const rows = useMemo(() => toRows(record?.instruction ?? goal, events, reviews), [record?.instruction, goal, events, reviews]);
   const memoryRefresh = useMemo(() => events.filter((e) => e.type === "advice").length, [events]);
   const openQuestion = record?.waiting_for_answer && rows.some((r) => r.kind === "question" && !r.answered);
   const queuedComments = useMemo(() => pendingComments(sentComments, events), [sentComments, events]);
