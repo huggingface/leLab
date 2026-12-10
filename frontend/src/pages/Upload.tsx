@@ -21,6 +21,7 @@ import {
 import { useApi } from "@/contexts/ApiContext";
 import { DatasetSource } from "@/lib/replayApi";
 import DeleteDatasetDialog from "@/components/dataset/DeleteDatasetDialog";
+import { readUploadResponse, UploadStage } from "@/lib/uploadProgress";
 
 interface DatasetInfo {
   dataset_repo_id: string;
@@ -61,7 +62,18 @@ const Upload = () => {
   const [tagsInput, setTagsInput] = useState(uploadConfig.tags.join(", "));
   const [isUploading, setIsUploading] = useState(false);
   const [uploadSuccess, setUploadSuccess] = useState(false);
+  const [uploadStage, setUploadStage] = useState<UploadStage>("preparing");
+  const [uploadStartedAt, setUploadStartedAt] = useState(0);
+  const [lastUploadUpdate, setLastUploadUpdate] = useState(0);
+  const [uploadClock, setUploadClock] = useState(0);
+  const [uploadConnectionError, setUploadConnectionError] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+
+  React.useEffect(() => {
+    if (!isUploading) return;
+    const timer = window.setInterval(() => setUploadClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isUploading]);
 
   // Load actual dataset information from backend
   React.useEffect(() => {
@@ -148,6 +160,12 @@ const Upload = () => {
   const handleUploadToHub = async () => {
     if (!datasetInfo) return;
 
+    const startedAt = Date.now();
+    setUploadStartedAt(startedAt);
+    setUploadClock(startedAt);
+    setLastUploadUpdate(0);
+    setUploadStage("preparing");
+    setUploadConnectionError(false);
     setIsUploading(true);
     try {
       // Parse tags from input
@@ -158,6 +176,7 @@ const Upload = () => {
 
       const response = await fetchWithHeaders(`${baseUrl}/upload-dataset`, {
         method: "POST",
+        headers: { Accept: "application/x-ndjson" },
         body: JSON.stringify({
           dataset_repo_id: datasetInfo.dataset_repo_id,
           tags,
@@ -165,7 +184,10 @@ const Upload = () => {
         }),
       });
 
-      const data = await response.json();
+      const data = await readUploadResponse(response, (stage) => {
+        if (stage) setUploadStage(stage);
+        setLastUploadUpdate(Date.now());
+      });
 
       if (response.ok && data.success) {
         setUploadSuccess(true);
@@ -197,9 +219,10 @@ const Upload = () => {
       }
     } catch (error) {
       console.error("Error uploading dataset:", error);
+      setUploadConnectionError(true);
       toast({
         title: "Connection Error",
-        description: "Could not connect to the backend server.",
+        description: "Lost contact with the upload. It may still be running; check the Hub before retrying.",
         variant: "destructive",
       });
     } finally {
@@ -237,6 +260,7 @@ const Upload = () => {
           <div className="flex items-center gap-3">
             <Button
               onClick={() => navigate("/")}
+              disabled={isUploading}
               variant="outline"
               className="border-gray-500 hover:border-gray-200 text-gray-300 hover:text-white"
             >
@@ -248,6 +272,7 @@ const Upload = () => {
               variant="outline"
               size="icon"
               aria-label="Delete dataset from disk"
+              disabled={isUploading}
               className="border-red-500/40 text-red-400 hover:border-red-400 hover:text-red-300 hover:bg-red-500/10"
             >
               <Trash2 className="w-4 h-4" />
@@ -372,6 +397,7 @@ const Upload = () => {
                     </Label>
                     <Input
                       id="tags"
+                      disabled={isUploading}
                       value={tagsInput}
                       onChange={(e) => setTagsInput(e.target.value)}
                       placeholder="robotics, lerobot, manipulation"
@@ -386,6 +412,7 @@ const Upload = () => {
                   <div className="flex items-center space-x-3">
                     <Checkbox
                       id="private"
+                      disabled={isUploading}
                       checked={uploadConfig.private}
                       onCheckedChange={(checked) =>
                         setUploadConfig({
@@ -412,6 +439,44 @@ const Upload = () => {
                   </p>
                 </div>
               </div>
+            )}
+
+            {isUploading && (
+              <div className="bg-blue-950/30 border border-blue-500/40 rounded-lg p-6 mb-6" aria-label="Upload progress">
+                <div className="flex items-center justify-between gap-4 mb-4">
+                  <h2 className="font-semibold text-blue-300" role="status">
+                    {uploadStage === "preparing" ? "Preparing your dataset" : "Uploading and finalizing on the Hub"}
+                  </h2>
+                  <span className="text-sm text-gray-400 tabular-nums">
+                    {formatDuration(Math.max(0, Math.floor((uploadClock - uploadStartedAt) / 1000)))} elapsed
+                  </span>
+                </div>
+                <ol className="space-y-3 text-sm">
+                  <li className="flex items-center gap-2 text-gray-300">
+                    {uploadStage === "preparing" ? <Loader2 className="w-4 h-4 animate-spin text-blue-400" /> : <CheckCircle className="w-4 h-4 text-green-400" />}
+                    Prepare dataset
+                  </li>
+                  <li className="flex items-center gap-2 text-gray-300">
+                    {uploadStage === "uploading" ? <Loader2 className="w-4 h-4 animate-spin text-blue-400" /> : <span className="w-4 h-4 rounded-full border border-gray-600" />}
+                    Transfer files and finalize the dataset
+                  </li>
+                </ol>
+                <p className="text-sm text-gray-400 mt-4">
+                  {uploadStage === "preparing"
+                    ? "Loading the recording and preparing its files for upload."
+                    : "The Hub may take a minute or more to finish after the files transfer. Keep this page open for confirmation."}
+                </p>
+                <p className="text-xs text-gray-500 mt-2">
+                  {!lastUploadUpdate ? "Connecting to the upload server…" : uploadClock - lastUploadUpdate > 10000
+                    ? "Waiting for a server update. The upload may still be running."
+                    : "Connected to the upload server"}
+                </p>
+              </div>
+            )}
+            {uploadConnectionError && (
+              <p role="alert" className="text-amber-300 bg-amber-950/20 border border-amber-700 rounded-lg p-4 mb-6">
+                Lost contact with the upload. It may still be running on the server. Check your datasets on the Hub before retrying.
+              </p>
             )}
 
             {/* Action Buttons */}

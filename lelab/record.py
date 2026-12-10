@@ -17,6 +17,7 @@ import re
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -722,9 +723,13 @@ def handle_delete_dataset(request: DatasetInfoRequest) -> dict[str, Any]:
     return {"success": True, "message": f"Deleted {repo_id}"}
 
 
-def handle_upload_dataset(request: UploadRequest) -> dict[str, Any]:
+def handle_upload_dataset(
+    request: UploadRequest, report_progress: Callable[[str], None] | None = None
+) -> dict[str, Any]:
     """Handle dataset upload to HuggingFace Hub"""
     try:
+        if report_progress:
+            report_progress("preparing")
         # Import LeRobotDataset to load and upload the dataset
         from lerobot.datasets import LeRobotDataset
 
@@ -740,6 +745,8 @@ def handle_upload_dataset(request: UploadRequest) -> dict[str, Any]:
         logger.info(f"Uploading to HuggingFace Hub with tags: {tags}, private: {request.private}")
 
         # Upload dataset to HuggingFace Hub
+        if report_progress:
+            report_progress("uploading")
         dataset.push_to_hub(tags=tags, private=request.private)
 
         logger.info(f"Dataset {request.dataset_repo_id} uploaded successfully to HuggingFace Hub")

@@ -87,6 +87,7 @@ from .teleoperate import (
 # Training is now job-based; see app/jobs.py.
 from .train import TrainingRequest
 from .update import handle_run_update, handle_update_check
+from .upload_progress import stream_upload
 from .utils import config
 from .utils.config import (
     FOLLOWER_CONFIG_PATH,
@@ -655,8 +656,14 @@ def recording_rerecord_episode():
 
 
 @app.post("/upload-dataset")
-def upload_dataset(request: UploadRequest):
+def upload_dataset(request: UploadRequest, http_request: Request):
     """Upload dataset to HuggingFace Hub"""
+    if "application/x-ndjson" in http_request.headers.get("accept", ""):
+        return StreamingResponse(
+            stream_upload(lambda report: handle_upload_dataset(request, report_progress=report)),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
     return handle_upload_dataset(request)
 
 
