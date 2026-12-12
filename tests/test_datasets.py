@@ -949,6 +949,29 @@ def test_thumbnails_clamped_to_episode_length(client: TestClient, browsable_data
     assert len(r.json()["thumbnails"]) <= 8
 
 
+def test_thumbnails_stop_at_packed_video_window(
+    client: TestClient, browsable_dataset: str, tmp_lerobot_home: Path
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # The first episode has a shorter packed video window than its tabular length.
+    path = tmp_lerobot_home / browsable_dataset / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    table = pq.read_table(path)
+    index = table.schema.get_field_index("length")
+    lengths = table["length"].to_pylist()
+    lengths[0] += 2
+    pq.write_table(table.set_column(index, "length", pa.array(lengths, type=table["length"].type)), path)
+
+    response = client.get(
+        "/dataset-thumbnails",
+        params={"repo_id": browsable_dataset, "episode_index": 0, "camera": "top", "count": 14},
+    )
+    body = response.json()
+    assert body["success"] is True
+    assert [tile["frame_index"] for tile in body["thumbnails"]] == list(range(12))
+
+
 def test_thumbnails_drop_a_bad_frame_without_relabelling(
     client: TestClient, browsable_dataset: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

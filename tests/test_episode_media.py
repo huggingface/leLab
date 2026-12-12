@@ -383,6 +383,45 @@ def test_extract_thumbnails_one_pass(dataset: str) -> None:
     assert all(png[:4] == b"\x89PNG" for _, png in thumbs)
 
 
+def test_extract_thumbnails_stay_inside_packed_window(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from lelab.episode_media import extract_thumbnails, locate_episode_video
+
+    d = _write_dataset(tmp_path, "demo", episodes=[(0, 12), (1, 8)], cameras=("top",))
+    loc = locate_episode_video(d, 0, camera="top")
+    loc = replace(loc, fps=20)
+    # Frame 23 targets 1.15s but the next decoded picture is episode 1 at 1.2s.
+    # Frame 24 targets the start of episode 1 directly.
+    thumbs = extract_thumbnails(loc, [0, 22, 23, 24])
+    assert [idx for idx, _ in thumbs] == [0, 22]
+
+
+def test_extract_thumbnails_exclude_rounded_window_end(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from lelab.episode_media import extract_thumbnails, locate_episode_video
+
+    d = _write_dataset(tmp_path, "demo", episodes=[(0, 1), (1, 2), (2, 3)], cameras=("top",))
+    loc = replace(locate_episode_video(d, 1, camera="top"), fps=20)
+    # The window ends at 0.1 + 0.2, but the next picture's encoded PTS is 0.3.
+    thumbs = extract_thumbnails(loc, [0, 2, 3, 4])
+    assert [idx for idx, _ in thumbs] == [0, 2]
+
+
+def test_extract_thumbnails_do_not_reuse_previous_episode_at_eof(tmp_path: Path) -> None:
+    from shutil import copyfile
+
+    from lelab.episode_media import extract_thumbnails, locate_episode_video
+
+    d = _write_dataset(tmp_path, "demo", episodes=[(0, 2), (1, 2)], cameras=("top",))
+    short = _write_dataset(tmp_path, "short", episodes=[(0, 2)], cameras=("top",))
+    loc = locate_episode_video(d, 1, camera="top")
+    copyfile(locate_episode_video(short, 0, camera="top").path, loc.path)
+    thumbs = extract_thumbnails(loc, [0, 1])
+    assert [idx for idx, _ in thumbs] == []
+
+
 def test_extract_thumbnails_empty_request(dataset: str) -> None:
     from lelab.episode_media import extract_thumbnails, locate_episode_video, resolve_dataset_dir
 
