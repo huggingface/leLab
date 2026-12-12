@@ -559,13 +559,32 @@ def extract_thumbnails(
         return []
 
     out: list[tuple[int, bytes]] = []
+    # Episode metadata sums durations as floats, while PyAV derives PTS from
+    # integer ticks. Treat sub-nanosecond differences as the same boundary.
+    tolerance_s = 1e-9
+    start = location.from_timestamp
+    end = location.to_timestamp
+    if start is not None:
+        start -= tolerance_s
+    if end is not None:
+        end -= tolerance_s
     try:
         with av.open(str(location.path)) as container:
             stream = container.streams.video[0]
             stream.thread_type = "AUTO"
             for idx in targets:
-                frame = _decode_at(container, stream, _frame_time(location, idx))
+                target = _frame_time(location, idx)
+                if idx < 0 or (end is not None and target >= end):
+                    continue
+                frame = _decode_at(container, stream, target)
                 if frame is None:
+                    continue
+                # A seek can advance into the next episode or return a prior
+                # episode's last frame when footage ends before the target.
+                timestamp = frame.time
+                if start is not None and (timestamp is None or timestamp < start):
+                    continue
+                if end is not None and (timestamp is None or timestamp >= end):
                     continue
                 img = frame.to_image()
                 if max_width > 0 and img.width > max_width:
