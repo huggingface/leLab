@@ -18,11 +18,13 @@ import DeleteDatasetDialog from "@/components/dataset/DeleteDatasetDialog";
 import EpisodeList from "@/components/dataset/EpisodeList";
 import EpisodeTaskDialog from "@/components/dataset/EpisodeTaskDialog";
 import EpisodeViewer from "@/components/dataset/EpisodeViewer";
+import HubDatasetPanel from "@/components/dataset/HubDatasetPanel";
 import MergeDatasetsDialog from "@/components/dataset/MergeDatasetsDialog";
 import MoveEpisodesDialog from "@/components/dataset/MoveEpisodesDialog";
 import DatasetPicker from "@/components/landing/DatasetPicker";
 import RecordingModal from "@/components/landing/RecordingModal";
 import { useApi } from "@/contexts/ApiContext";
+import { useDatasetDownload } from "@/hooks/useDatasetDownload";
 import { useDatasets } from "@/hooks/useDatasets";
 import { useEpisodeDetail, useEpisodes } from "@/hooks/useEpisodes";
 import { useRecording } from "@/hooks/useRecording";
@@ -47,7 +49,8 @@ const Stat: React.FC<{ label: string; value: string }> = ({ label, value }) => (
  *
  * Local datasets only: the visualize_dataset Space renders from a Hub repo
  * path, so a dataset you just recorded can't be opened there until it has been
- * uploaded. This reads the files on disk instead.
+ * uploaded. This reads the files on disk instead. A dataset that is only on the
+ * Hub is offered for download (or the Hub viewer) in place of the episodes.
  */
 const EditDataset = () => {
   const navigate = useNavigate();
@@ -69,10 +72,18 @@ const EditDataset = () => {
   const repoId = searchParams.get("dataset");
   const episodeParam = searchParams.get("episode");
   const episodeIndex = episodeParam === null ? null : Number(episodeParam);
-  const selectedSource = datasets.find((d) => d.repo_id === repoId)?.source;
+  const selected = datasets.find((d) => d.repo_id === repoId);
+  const selectedSource = selected?.source;
   const selectedIsLocal = selectedSource === "local" || selectedSource === "both";
 
   const { data, loading, error, refresh: refreshEpisodes, applyTask } = useEpisodes(repoId);
+  // Not listed as local and not readable from disk: a Hub dataset (listed, or a
+  // typed id) to download first.
+  const notOnDisk = !!repoId && !datasetsLoading && !selectedIsLocal && !loading && !data?.success;
+  const { download, start: startDownload } = useDatasetDownload(notOnDisk ? repoId : null, () => {
+    refresh();
+    refreshEpisodes();
+  });
   const {
     detail,
     loading: detailLoading,
@@ -104,11 +115,7 @@ const EditDataset = () => {
     return api ? { ...params, api } : params;
   };
   const setDataset = (next: string) => setSearchParams(withApi({ dataset: next }));
-  // A Hub-only dataset has no videos on disk to browse, so it opens in the Hub viewer.
-  const handlePickExisting = (item: DatasetItem) => {
-    if (item.source === "hub") openHubViewer(item.repo_id, item.private);
-    else setDataset(item.repo_id);
-  };
+  const handlePickExisting = (item: DatasetItem) => setDataset(item.repo_id);
   const handleMerge = async (sourceRepoIds: string[], outputName: string) => {
     const result = await mergeLocalDatasets(baseUrl, fetchWithHeaders, sourceRepoIds, outputName);
     refresh();
@@ -218,7 +225,7 @@ const EditDataset = () => {
                 datasets={datasets}
                 loading={datasetsLoading}
                 onPickExisting={handlePickExisting}
-                onOpenCustom={(id) => openHubViewer(id, true)}
+                onOpenCustom={setDataset}
                 onCreateNew={recording.openForNew}
               >
                 <Button
@@ -272,7 +279,7 @@ const EditDataset = () => {
                 </a>
               </Button>
             )}
-            {repoId && selectedSource !== "both" && (
+            {repoId && selectedSource === "local" && (
               <Button
                 variant="outline"
                 size="sm"
@@ -323,8 +330,8 @@ const EditDataset = () => {
             <p className="text-sm text-gray-400">Select a dataset to browse its episodes.</p>
             {!datasetsLoading && localDatasets.length === 0 && (
               <p className="mt-2 text-xs text-gray-600">
-                No datasets in the local LeRobot cache. Record one, or download it from the
-                Hub first.
+                No datasets in the local LeRobot cache. Record one, or pick a Hub dataset (or
+                type its owner/name) to download it.
               </p>
             )}
           </div>
@@ -337,7 +344,17 @@ const EditDataset = () => {
           </div>
         )}
 
-        {repoId && error && (
+        {repoId && notOnDisk && (
+          <HubDatasetPanel
+            repoId={repoId}
+            download={download}
+            onDownload={startDownload}
+            // A typed id may be private, so it goes through the login redirect.
+            onOpenViewer={() => openHubViewer(repoId, selected?.private ?? true)}
+          />
+        )}
+
+        {repoId && error && !notOnDisk && (
           <div className="flex items-start gap-2 rounded-lg border border-red-900/50 bg-red-950/30 p-4">
             <AlertCircle className="mt-0.5 h-4 w-4 flex-none text-red-400" />
             <div>

@@ -551,10 +551,8 @@ def handle_episode_task_status(repo_id: str) -> dict[str, Any]:
 
 # ── episode browsing ────────────────────────────────────────────────────────
 #
-# Everything below reads a *local* dataset only. Browsing a Hub-only dataset
-# would mean pulling its videos down first, so the frontend offers the episode
-# browser for entries whose `source` is "local" or "both" and keeps sending
-# Hub-only ones to the visualize_dataset Space.
+# Everything below reads a *local* dataset only. For a Hub-only dataset the
+# frontend offers a download (`hub_download`) or the visualize_dataset Space.
 
 
 def handle_list_episodes(repo_id: str) -> dict[str, Any]:

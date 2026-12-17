@@ -14,7 +14,6 @@ import { useRobots } from "@/hooks/useRobots";
 import { useDatasets } from "@/hooks/useDatasets";
 import { useRecording } from "@/hooks/useRecording";
 import { DatasetItem } from "@/lib/replayApi";
-import { openHubViewer } from "@/lib/hubViewer";
 import { isHostedSpace } from "@/lib/isHostedSpace";
 
 const ON_SPACE = isHostedSpace();
@@ -40,22 +39,12 @@ const Landing = () => {
 
   const handleTrainingClick = () => navigate("/training");
 
-  const handlePickExisting = (item: DatasetItem) => {
-    // Anything with files on disk opens in the local episode browser; upload and
-    // delete are reachable from there. A Hub-only dataset has no videos here to
-    // decode, so it still goes out to the visualize_dataset Space.
-    if (item.source === "local" || item.source === "both") {
-      navigate(`/edit-dataset?dataset=${encodeURIComponent(item.repo_id)}`);
-      return;
-    }
-    openHubViewer(item.repo_id, item.private);
-  };
-
-  const handleOpenCustom = (repoId: string) => {
-    // Custom-typed repo IDs are always treated as Hub paths. We don't know
-    // privacy, so route through the login redirect to be safe.
-    openHubViewer(repoId, true);
-  };
+  // Every dataset opens in the episode browser: upload and delete are reachable
+  // from there, and a dataset that is only on the Hub (picked, or a typed id) is
+  // offered for download or the visualize_dataset Space.
+  const openDataset = (repoId: string) =>
+    navigate(`/edit-dataset?dataset=${encodeURIComponent(repoId)}`);
+  const handlePickExisting = (item: DatasetItem) => openDataset(item.repo_id);
 
   return (
     <div
@@ -90,7 +79,7 @@ const Landing = () => {
                 datasets={datasets}
                 loading={datasetsLoading}
                 onPickExisting={handlePickExisting}
-                onOpenCustom={handleOpenCustom}
+                onOpenCustom={openDataset}
                 onCreateNew={recording.openForNew}
               >
                 <Button

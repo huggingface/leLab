@@ -190,6 +190,18 @@ export function formatDuration(seconds: number | null | undefined): string {
   return `${m}m ${String(s).padStart(2, "0")}s`;
 }
 
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
+}
+
 /**
  * Parse "3, 7, 10-12" into sorted episode indices. Returns null when the text
  * is not a list of indices and ranges below `total`.

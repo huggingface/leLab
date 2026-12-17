@@ -42,7 +42,7 @@ A page will automatically open in your browser and you are ready to go.
     </tr>
     <tr>
       <td>🔎 <b>Browse</b></td>
-      <td>Watch the episodes of a dataset on disk — every camera, frame by frame, with a joint-motion trace. No upload required.</td>
+      <td>Watch the episodes of a dataset on disk — every camera, frame by frame, with a joint-motion trace. No upload required, and a dataset that is only on the Hub downloads in one click.</td>
     </tr>
     <tr>
       <td>🧠 <b>Train</b></td>
