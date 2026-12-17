@@ -24,6 +24,18 @@ Grab the one-liner from the [LeLab Space](https://huggingface.co/spaces/lerobot/
 
 A page will automatically open in your browser and you are ready to go.
 
+### Open LeLab from another device
+
+LeLab listens on `127.0.0.1:8000`, so only the computer it runs on can open it. To use it from a laptop or tablet next to the arm, listen on your network instead, and pick another port if `8000` is taken:
+
+```bash
+lelab --host 0.0.0.0              # then open http://<this-computer's-IP>:8000
+lelab --host 0.0.0.0 --port 9000  # same, on port 9000
+lelab --stop --port 9000          # stop a LeLab started on a custom port
+```
+
+LeLab has no login: anyone who can reach that address can drive the arms and act with this computer's Hugging Face account, so only do this on a network you trust. Camera setup and teleoperation previews come from the browser's own cameras, so set cameras up in a browser on the computer they are plugged into; the live feed while recording comes from LeLab and shows on any device.
+
 ## What you can do
 
 <div align="center">
