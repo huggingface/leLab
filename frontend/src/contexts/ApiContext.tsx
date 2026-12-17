@@ -1,4 +1,5 @@
 import React, { createContext, useContext, ReactNode, useState, useCallback, useMemo } from "react";
+import { defaultApiBaseUrl } from "@/lib/apiBaseUrl";
 
 interface ApiContextType {
   baseUrl: string;
@@ -31,7 +32,7 @@ const resolveInitialBaseUrl = (): string => {
     }
   }
 
-  return DEFAULT_LOCALHOST;
+  return defaultApiBaseUrl(window.location, import.meta.env.DEV);
 };
 
 export const ApiProvider: React.FC<{ children: ReactNode }> = ({

@@ -17,7 +17,7 @@ LeLab launcher.
 
 Default mode starts FastAPI on :8000 and serves the built frontend/dist
 bundle from the same process. Dev mode starts Vite on :8080 and uvicorn
---reload on :8000.
+--reload on :8000. Both listen on 127.0.0.1 unless `--host` says otherwise.
 """
 
 from __future__ import annotations
@@ -51,6 +51,9 @@ FRONTEND_NODE_MODULES = FRONTEND_PATH / "node_modules"
 HOST = "127.0.0.1"
 BACKEND_PORT = 8000
 FRONTEND_DEV_PORT = 8080
+# Bind addresses that mean "every interface": probe and open them through loopback.
+_WILDCARD_LOOPBACK = {"0.0.0.0": "127.0.0.1", "::": "::1"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
 def _fail(message: str) -> NoReturn:
@@ -58,10 +61,38 @@ def _fail(message: str) -> NoReturn:
     raise SystemExit(1)
 
 
+def _local_address(host: str) -> str:
+    """The address this machine reaches a server bound to `host` on."""
+    return _WILDCARD_LOOPBACK.get(host, host)
+
+
+def _browser_url(host: str, port: int) -> str:
+    """URL for the local browser to open a server bound to `host`."""
+    if host in _WILDCARD_LOOPBACK or host in _LOOPBACK_HOSTS:
+        return f"http://localhost:{port}/"
+    if ":" in host:  # IPv6 literal
+        return f"http://[{host}]:{port}/"
+    return f"http://{host}:{port}/"
+
+
+def _warn_if_exposed(host: str, port: int) -> None:
+    if host in _LOOPBACK_HOSTS:
+        return
+    logger.warning(
+        "LeLab is listening on %s:%d. It has no authentication: anyone who can reach this "
+        "port can drive the arms and act with this machine's Hugging Face login. "
+        "Only use --host on a network you trust.",
+        host,
+        port,
+    )
+
+
 def _is_port_open(port: int, host: str = HOST) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(1)
-        return sock.connect_ex((host, port)) == 0
+    try:
+        with socket.create_connection((_local_address(host), port), timeout=1):
+            return True
+    except OSError:
+        return False
 
 
 def _wait_for_port(port: int, timeout: int = 30, host: str = HOST) -> bool:
@@ -82,7 +113,7 @@ def _ensure_port_available(name: str, port: int, host: str = HOST) -> None:
     )
 
 
-def _find_lelab_pids() -> dict[int, str]:
+def _find_lelab_pids(ports: set[int]) -> dict[int, str]:
     """PIDs that look like a running LeLab dev backend/frontend, with a reason.
 
     On Windows the uvicorn --reload worker inherits the listening socket from
@@ -93,11 +124,10 @@ def _find_lelab_pids() -> dict[int, str]:
       1. cmdline runs `uvicorn ... lelab.server`  (the reload supervisor / prod)
       2. an orphaned reload worker (`multiprocessing.spawn`) whose cwd is this
          project
-      3. anything actually LISTENING on :8000 / :8080  (per-process scan, which
-         is more reliable than the global table on Windows)
+      3. anything actually LISTENING on `ports`  (per-process scan, which is
+         more reliable than the global table on Windows)
     """
     me = os.getpid()
-    ports = {BACKEND_PORT, FRONTEND_DEV_PORT}
     targets: dict[int, str] = {}
     for proc in psutil.process_iter(["pid", "cmdline"]):
         pid = proc.info["pid"]
@@ -125,15 +155,15 @@ def _find_lelab_pids() -> dict[int, str]:
     return targets
 
 
-def _run_stop() -> None:
-    """Stop a running LeLab and free :8000 / :8080.
+def _run_stop(port: int = BACKEND_PORT) -> None:
+    """Stop a running LeLab and free the backend port and :8080.
 
     The escape hatch for when a previous run left an orphaned Vite or uvicorn
     process holding the ports.
     """
-    targets = _find_lelab_pids()
+    targets = _find_lelab_pids({port, FRONTEND_DEV_PORT})
     if not targets:
-        logger.info("Nothing to stop: no LeLab process found on :%d / :%d.", BACKEND_PORT, FRONTEND_DEV_PORT)
+        logger.info("Nothing to stop: no LeLab process found on :%d / :%d.", port, FRONTEND_DEV_PORT)
         return
     for pid, reason in targets.items():
         logger.info("Stopping pid %d (%s)...", pid, reason)
@@ -297,14 +327,15 @@ def _open_browser_url(url: str, no_open: bool) -> None:
     webbrowser.open(url)
 
 
-def _open_browser_when_ready(port: int, no_open: bool) -> None:
+def _open_browser_when_ready(port: int, no_open: bool, host: str = HOST) -> None:
+    url = _browser_url(host, port)
     if no_open:
-        logger.info("Browser launch disabled. Open http://localhost:%d/ when ready.", port)
+        logger.info("Browser launch disabled. Open %s when ready.", url)
         return
 
     for _ in range(60):
-        if _is_port_open(port):
-            _open_browser_url(f"http://localhost:{port}/", no_open=False)
+        if _is_port_open(port, host):
+            _open_browser_url(url, no_open=False)
             return
         time.sleep(0.5)
 
@@ -330,20 +361,27 @@ def _monitor_processes(processes: Sequence[tuple[str, subprocess.Popen]]) -> Non
                 raise SystemExit(returncode)
 
 
-def _run_prod(*, no_open: bool = False, rebuild: bool = False) -> None:
+def _run_prod(
+    *,
+    no_open: bool = False,
+    rebuild: bool = False,
+    host: str = HOST,
+    port: int = BACKEND_PORT,
+) -> None:
     """Serve built frontend from backend on a single port."""
-    _ensure_port_available("Backend", BACKEND_PORT)
+    _ensure_port_available("Backend", port, host)
     if rebuild:
         _run_frontend_build()
     _ensure_frontend_dist()
 
-    logger.info("Starting LeLab on http://localhost:%d ...", BACKEND_PORT)
-    threading.Thread(target=_open_browser_when_ready, args=(BACKEND_PORT, no_open), daemon=True).start()
+    logger.info("Starting LeLab on %s ...", _browser_url(host, port))
+    _warn_if_exposed(host, port)
+    threading.Thread(target=_open_browser_when_ready, args=(port, no_open, host), daemon=True).start()
 
     config = uvicorn.Config(
         "lelab.server:app",
-        host=HOST,
-        port=BACKEND_PORT,
+        host=host,
+        port=port,
         log_level="info",
         reload=False,
         timeout_graceful_shutdown=2,
@@ -387,31 +425,32 @@ def _run_prod(*, no_open: bool = False, rebuild: bool = False) -> None:
     server.run()
 
 
-def _run_dev(*, no_open: bool = False) -> None:
+def _run_dev(*, no_open: bool = False, host: str = HOST, port: int = BACKEND_PORT) -> None:
     """Start Vite HMR plus uvicorn reload."""
     _ensure_frontend_path()
     _require_command("node")
     _require_command("npm")
-    _ensure_port_available("Backend", BACKEND_PORT)
-    _ensure_port_available("Frontend", FRONTEND_DEV_PORT)
+    _ensure_port_available("Backend", port, host)
+    _ensure_port_available("Frontend", FRONTEND_DEV_PORT, host)
     _ensure_frontend_deps()
 
     processes: list[tuple[str, subprocess.Popen]] = []
-    frontend_url = f"http://localhost:{FRONTEND_DEV_PORT}/?api=http://localhost:{BACKEND_PORT}"
+    backend_url = _browser_url(host, port).rstrip("/")
+    frontend_url = f"{_browser_url(host, FRONTEND_DEV_PORT)}?api={backend_url}"
 
     try:
         frontend_process = _start_process(
             "frontend",
-            ["npm", "run", "dev", "--", "--host", HOST, "--port", str(FRONTEND_DEV_PORT)],
+            ["npm", "run", "dev", "--", "--host", host, "--port", str(FRONTEND_DEV_PORT)],
             FRONTEND_PATH,
         )
         processes.append(("frontend", frontend_process))
-        if not _wait_for_port(FRONTEND_DEV_PORT):
+        if not _wait_for_port(FRONTEND_DEV_PORT, host=host):
             if frontend_process.poll() is not None:
                 _fail(
                     f"Frontend exited early with code {frontend_process.returncode}. Check the Vite output above."
                 )
-            _fail(f"Frontend never became ready on http://localhost:{FRONTEND_DEV_PORT}.")
+            _fail(f"Frontend never became ready on {_browser_url(host, FRONTEND_DEV_PORT)}.")
 
         backend_process = _start_process(
             "backend",
@@ -421,9 +460,9 @@ def _run_dev(*, no_open: bool = False) -> None:
                 "uvicorn",
                 "lelab.server:app",
                 "--host",
-                HOST,
+                host,
                 "--port",
-                str(BACKEND_PORT),
+                str(port),
                 "--reload",
                 # Same as prod: an open /camera-feed stream would otherwise
                 # hold off the shutdown hook that saves an active recording.
@@ -434,17 +473,18 @@ def _run_dev(*, no_open: bool = False) -> None:
             env=os.environ.copy(),
         )
         processes.append(("backend", backend_process))
-        if not _wait_for_port(BACKEND_PORT, timeout=15):
+        if not _wait_for_port(port, timeout=15, host=host):
             if backend_process.poll() is not None:
                 _fail(
                     f"Backend exited early with code {backend_process.returncode}. Check the uvicorn output above."
                 )
-            _fail(f"Backend never became ready on http://localhost:{BACKEND_PORT}.")
+            _fail(f"Backend never became ready on {backend_url}.")
 
         _open_browser_url(frontend_url, no_open=no_open)
         logger.info("Dev mode running. Press Ctrl+C to stop.")
-        logger.info("Frontend: http://localhost:%d", FRONTEND_DEV_PORT)
-        logger.info("Backend:  http://localhost:%d", BACKEND_PORT)
+        logger.info("Frontend: %s", _browser_url(host, FRONTEND_DEV_PORT))
+        logger.info("Backend:  %s", backend_url)
+        _warn_if_exposed(host, port)
         _install_signal_handlers()
         _monitor_processes(processes)
     except BaseException:
@@ -471,9 +511,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Do not open a browser automatically.",
     )
     parser.add_argument(
+        "--host",
+        default=HOST,
+        help="Address to listen on (default: %(default)s, this machine only). "
+        "Use 0.0.0.0 to open LeLab from other devices on your network; "
+        "in --dev mode it applies to the Vite server too.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=BACKEND_PORT,
+        help="Port for the UI and API (default: %(default)s). In --dev mode, the API port.",
+    )
+    parser.add_argument(
         "--stop",
         action="store_true",
-        help="Stop a running LeLab (free ports 8000/8080) and exit.",
+        help="Stop a running LeLab (free the --port and 8080) and exit.",
     )
     return parser
 
@@ -483,16 +536,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     if args.stop:
-        _run_stop()
+        _run_stop(args.port)
         return
 
     if args.dev and args.rebuild:
         parser.error("--rebuild is for production mode; dev mode serves from Vite.")
 
     if args.dev:
-        _run_dev(no_open=args.no_open)
+        _run_dev(no_open=args.no_open, host=args.host, port=args.port)
     else:
-        _run_prod(no_open=args.no_open, rebuild=args.rebuild)
+        _run_prod(no_open=args.no_open, rebuild=args.rebuild, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
