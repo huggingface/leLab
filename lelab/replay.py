@@ -50,9 +50,25 @@ def _episode_actions(repo_id: str, episode_index: int) -> tuple[list[dict[str, f
     """The episode's recorded actions as follower commands, and the dataset fps."""
     dataset_dir = episode_media.resolve_dataset_dir(repo_id)
     info = episode_media.read_info(dataset_dir)
-    names = info["features"]["action"]["names"]
+    names = _action_names(info)
     rows = episode_media.load_episode_actions(dataset_dir, episode_index)
+    if rows and len(rows[0]) != len(names):
+        raise ValueError(f"{repo_id} names {len(names)} action values but stores {len(rows[0])}")
     return [dict(zip(names, row, strict=True)) for row in rows], info["fps"]
+
+
+def _action_names(info: dict[str, Any]) -> list[str]:
+    """The action vector's joint names.
+
+    LeRobot records a list; older datasets group the names under an axis, as in
+    ``{"motors": ["motor_0", ...]}``.
+    """
+    names = (info.get("features", {}).get("action") or {}).get("names")
+    if isinstance(names, dict):
+        names = [name for group in names.values() for name in group]
+    if not names:
+        raise ValueError("This dataset does not name its action values, so they can't drive the arm")
+    return [str(name) for name in names]
 
 
 def handle_start_replay(request: ReplayRequest) -> dict[str, Any]:
@@ -81,6 +97,12 @@ def handle_start_replay(request: ReplayRequest) -> dict[str, Any]:
 
         follower_id = setup_follower_calibration_file(request.follower_config)
         robot = SO101Follower(SO101FollowerConfig(port=request.follower_port, id=follower_id))
+        missing = set(robot.action_features) - set(actions[0] if actions else {})
+        if missing:
+            raise ValueError(
+                f"{request.dataset_repo_id} was not recorded on an SO-101 follower: "
+                f"its actions have no {', '.join(sorted(missing))}"
+            )
         try:
             robot.bus.connect()
         except Exception as e:

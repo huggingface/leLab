@@ -60,19 +60,21 @@ const EpisodeViewer: React.FC<EpisodeViewerProps> = ({ repoId, detail, onNavigat
   // [fromTs, toTs). Everything below is expressed against that window.
   const fromTs = activeInfo?.from_timestamp ?? 0;
   const toTs = activeInfo?.to_timestamp ?? fromTs + (detail.duration_s ?? 0);
+  // An image camera has no video to drive playback: a timer steps through its
+  // frames instead, and every video shown beside it follows the frame.
+  const imageDriver = activeInfo?.kind === "image";
 
   const seekToFrame = useCallback(
     (frameIndex: number) => {
-      const v = driverRef.current;
-      if (!v) return;
       const clamped = Math.max(0, Math.min(frameIndex, Math.max(detail.length - 1, 0)));
+      setCurrentFrame(clamped);
+      const v = driverRef.current;
       // Seek to the frame's CENTER, not its boundary. A boundary seek sits
       // epsilon away from `clamped / fps`, so the timeupdate recompute
       // (floor((t - fromTs) * fps)) can floor to the previous frame: stepping
       // right went +1 then snapped back, stepping left jumped 2. Mid-frame,
       // floor(clamped + 0.5) is immune to float error in either direction.
-      v.currentTime = fromTs + (clamped + 0.5) / fps;
-      setCurrentFrame(clamped);
+      if (v) v.currentTime = fromTs + (clamped + 0.5) / fps;
     },
     [fromTs, fps, detail.length],
   );
@@ -96,7 +98,10 @@ const EpisodeViewer: React.FC<EpisodeViewerProps> = ({ repoId, detail, onNavigat
   // (a new element is always paused) and leaves a frozen frame behind.
   useEffect(() => {
     const v = driverRef.current;
-    if (!v) return;
+    if (!v) {
+      setCurrentFrame(0);
+      return;
+    }
     const wasPlaying = !v.paused;
     const goToEpisode = () => {
       v.currentTime = fromTs;
@@ -147,9 +152,34 @@ const EpisodeViewer: React.FC<EpisodeViewerProps> = ({ repoId, detail, onNavigat
     }
   }, [toTs, fromTs, fps, showAll, cams, activeCam, playing]);
 
+  // The image driver's clock: one frame per tick, looping inside the episode.
+  useEffect(() => {
+    if (!imageDriver || !playing) return;
+    const frames = Math.max(detail.length, 1);
+    const id = window.setInterval(
+      () => setCurrentFrame((f) => (f + 1) % frames),
+      1000 / (fps * rate),
+    );
+    return () => window.clearInterval(id);
+  }, [imageDriver, playing, detail.length, fps, rate]);
+
+  // With an image driver, videos shown beside it are paused and moved to its frame.
+  useEffect(() => {
+    if (!imageDriver || !showAll) return;
+    for (const c of cams) {
+      const el = secondaryRefs.current[c.name];
+      if (c.kind !== "video" || !el) continue;
+      if (!el.paused) el.pause();
+      el.currentTime = (c.from_timestamp ?? 0) + (currentFrame + 0.5) / fps;
+    }
+  }, [imageDriver, showAll, cams, currentFrame, fps]);
+
   const togglePlay = useCallback(() => {
     const v = driverRef.current;
-    if (!v) return;
+    if (!v) {
+      setPlaying((p) => !p);
+      return;
+    }
     if (v.paused) {
       void v.play().then(
         () => setPlaying(true),
@@ -164,9 +194,12 @@ const EpisodeViewer: React.FC<EpisodeViewerProps> = ({ repoId, detail, onNavigat
   // The arm replays at the recording's speed; run the footage alongside it.
   const playFromStart = useCallback(() => {
     const v = driverRef.current;
-    if (!v) return;
     setRate(1);
     seekToFrame(0);
+    if (!v) {
+      setPlaying(true);
+      return;
+    }
     void v.play().then(
       () => setPlaying(true),
       () => setPlaying(false),
@@ -205,7 +238,7 @@ const EpisodeViewer: React.FC<EpisodeViewerProps> = ({ repoId, detail, onNavigat
   if (!activeInfo) {
     return (
       <div className="flex h-64 items-center justify-center rounded-lg border border-gray-800 bg-gray-950 text-sm text-gray-500">
-        This episode has no camera videos on disk.
+        This episode has no camera footage on disk.
       </div>
     );
   }
@@ -280,36 +313,46 @@ const EpisodeViewer: React.FC<EpisodeViewerProps> = ({ repoId, detail, onNavigat
         }
       >
         <div className="relative flex items-center justify-center overflow-hidden rounded-lg border border-gray-800 bg-black">
-          <video
-            // Keyed on the file, not the episode: paging within one mp4 seeks
-            // instead of rebuilding the player, so playback survives the switch.
-            key={`${activeCam}-${activeInfo.chunk}-${activeInfo.file_index}`}
-            ref={driverRef}
-            src={videoUrl(baseUrl, repoId, activeCam, activeInfo.chunk, activeInfo.file_index)}
-            // The episode's first frame, decoded server-side, so the box shows
-            // the scene immediately instead of sitting black while the mp4
-            // downloads and seeks to the episode's window.
-            poster={frameUrl(baseUrl, repoId, detail.episode_index, activeCam, 0, 640)}
-            // Height-capped and ratio-natural: robot cameras are 4:3, so forcing
-            // a 16:9 box would pillarbox them. The cap is sized so the transport,
-            // motion trace and film strip all stay above the fold on a laptop.
-            className={`w-auto max-w-full bg-black object-contain ${
-              showAll && cams.length > 1 ? "max-h-[22vh]" : "max-h-[42vh]"
-            }`}
-            preload="auto"
-            playsInline
-            muted
-            onLoadedMetadata={handleLoadedMetadata}
-            onTimeUpdate={handleTimeUpdate}
-            onEnded={(e) => {
-              const v = e.currentTarget;
-              v.currentTime = fromTs;
-              setCurrentFrame(0);
-              void v.play().catch(() => setPlaying(false));
-            }}
-            onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-          />
+          {activeInfo.kind === "image" ? (
+            <img
+              src={frameUrl(baseUrl, repoId, detail.episode_index, activeCam, currentFrame, 640)}
+              alt={`${activeCam} frame ${currentFrame}`}
+              className={`w-auto max-w-full bg-black object-contain ${
+                showAll && cams.length > 1 ? "max-h-[22vh]" : "max-h-[42vh]"
+              }`}
+            />
+          ) : (
+            <video
+              // Keyed on the file, not the episode: paging within one mp4 seeks
+              // instead of rebuilding the player, so playback survives the switch.
+              key={`${activeCam}-${activeInfo.chunk}-${activeInfo.file_index}`}
+              ref={driverRef}
+              src={videoUrl(baseUrl, repoId, activeCam, activeInfo.chunk, activeInfo.file_index)}
+              // The episode's first frame, decoded server-side, so the box shows
+              // the scene immediately instead of sitting black while the mp4
+              // downloads and seeks to the episode's window.
+              poster={frameUrl(baseUrl, repoId, detail.episode_index, activeCam, 0, 640)}
+              // Height-capped and ratio-natural: robot cameras are 4:3, so forcing
+              // a 16:9 box would pillarbox them. The cap is sized so the transport,
+              // motion trace and film strip all stay above the fold on a laptop.
+              className={`w-auto max-w-full bg-black object-contain ${
+                showAll && cams.length > 1 ? "max-h-[22vh]" : "max-h-[42vh]"
+              }`}
+              preload="auto"
+              playsInline
+              muted
+              onLoadedMetadata={handleLoadedMetadata}
+              onTimeUpdate={handleTimeUpdate}
+              onEnded={(e) => {
+                const v = e.currentTarget;
+                v.currentTime = fromTs;
+                setCurrentFrame(0);
+                void v.play().catch(() => setPlaying(false));
+              }}
+              onPlay={() => setPlaying(true)}
+              onPause={() => setPlaying(false)}
+            />
+          )}
           <span className="absolute left-2 top-2 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-gray-300">
             {activeCam}
           </span>
@@ -321,21 +364,29 @@ const EpisodeViewer: React.FC<EpisodeViewerProps> = ({ repoId, detail, onNavigat
               key={c.name}
               className="relative flex items-center justify-center overflow-hidden rounded-lg border border-gray-800 bg-black"
             >
-              <video
-                key={`${c.name}-${c.chunk}-${c.file_index}`}
-                ref={(el) => {
-                  secondaryRefs.current[c.name] = el;
-                }}
-                src={videoUrl(baseUrl, repoId, c.name, c.chunk, c.file_index)}
-                poster={frameUrl(baseUrl, repoId, detail.episode_index, c.name, 0, 640)}
-                className="max-h-[22vh] w-auto max-w-full bg-black object-contain"
-                preload="auto"
-                playsInline
-                muted
-                onLoadedMetadata={(e) => {
-                  e.currentTarget.currentTime = c.from_timestamp ?? 0;
-                }}
-              />
+              {c.kind === "image" ? (
+                <img
+                  src={frameUrl(baseUrl, repoId, detail.episode_index, c.name, currentFrame, 640)}
+                  alt={`${c.name} frame ${currentFrame}`}
+                  className="max-h-[22vh] w-auto max-w-full bg-black object-contain"
+                />
+              ) : (
+                <video
+                  key={`${c.name}-${c.chunk}-${c.file_index}`}
+                  ref={(el) => {
+                    secondaryRefs.current[c.name] = el;
+                  }}
+                  src={videoUrl(baseUrl, repoId, c.name, c.chunk, c.file_index)}
+                  poster={frameUrl(baseUrl, repoId, detail.episode_index, c.name, 0, 640)}
+                  className="max-h-[22vh] w-auto max-w-full bg-black object-contain"
+                  preload="auto"
+                  playsInline
+                  muted
+                  onLoadedMetadata={(e) => {
+                    e.currentTarget.currentTime = c.from_timestamp ?? 0;
+                  }}
+                />
+              )}
               <span className="absolute left-2 top-2 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-gray-300">
                 {c.name}
               </span>

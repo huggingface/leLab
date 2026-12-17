@@ -20,8 +20,10 @@ export interface EpisodeListResponse {
   episodes: EpisodeSummary[];
 }
 
-export interface EpisodeCamera {
+/** A camera stored as mp4s, several episodes back to back in each file. */
+export interface VideoCamera {
   name: string;
+  kind: "video";
   /**
    * Where this episode starts inside the camera's mp4. Several episodes share
    * one file, so this is almost never 0 — and each camera carries its own
@@ -33,6 +35,18 @@ export interface EpisodeCamera {
   chunk: number;
   file_index: number;
 }
+
+/** A camera stored as one encoded image per frame (dtype "image"): no video to play. */
+export interface ImageCamera {
+  name: string;
+  kind: "image";
+  from_timestamp: null;
+  to_timestamp: null;
+  chunk: null;
+  file_index: null;
+}
+
+export type EpisodeCamera = VideoCamera | ImageCamera;
 
 export interface EpisodeDetail {
   success: boolean;

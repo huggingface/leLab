@@ -27,7 +27,13 @@ The layout this understands (LeRobot v3.0)::
 
     <dataset>/meta/info.json
     <dataset>/meta/episodes/chunk-000/file-000.parquet
-    <dataset>/videos/observation.images.<camera>/chunk-000/file-000.mp4
+    <dataset>/data/chunk-000/file-000.parquet
+    <dataset>/videos/<camera feature key>/chunk-000/file-000.mp4
+
+A camera is any feature ``info.json`` declares with dtype ``video`` (frames in
+the mp4s under ``videos/``) or ``image`` (encoded frames stored per row in the
+data parquet), whatever its key: LeRobot records ``observation.images.<name>``,
+but datasets such as ``lerobot/pusht`` use ``observation.image``.
 
 Several episodes usually share one mp4. Each episode's slice of the file is
 recorded in the episodes parquet as ``.../from_timestamp`` and
@@ -48,7 +54,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-VIDEO_KEY_PREFIX = "observation.images."
+# The key prefix LeRobot gives recorded cameras. Only used to shorten names:
+# which features are cameras comes from their dtype, not their key.
+CAMERA_KEY_PREFIX = "observation.images."
 
 
 class DatasetNotFoundError(LookupError):
@@ -120,14 +128,69 @@ def read_info(dataset_dir: Path) -> dict[str, Any]:
         raise DatasetNotFoundError(f"Unreadable meta/info.json in {dataset_dir}: {e}") from e
 
 
-def list_cameras(dataset_dir: Path) -> list[str]:
-    """Camera names stored as video features (``observation.images.<name>``)."""
-    features = read_info(dataset_dir).get("features") or {}
-    return sorted(
-        key.removeprefix(VIDEO_KEY_PREFIX)
-        for key, feat in features.items()
-        if key.startswith(VIDEO_KEY_PREFIX) and isinstance(feat, dict) and feat.get("dtype") == "video"
-    )
+@dataclass(frozen=True)
+class CameraFeature:
+    """One camera of a dataset, as ``info.json`` declares it."""
+
+    # What the API and the UI call it: ``observation.images.<name>`` is
+    # shortened to ``<name>``, any other key is kept whole.
+    name: str
+    # The feature key: the column, the ``videos/`` subdirectory and the prefix
+    # of the per-camera columns of the episodes parquet.
+    key: str
+    # "video" (mp4s under ``videos/``) or "image" (frames in the data parquet).
+    dtype: str
+    height: int | None
+    width: int | None
+
+
+_CAMERA_DTYPES = ("video", "image")
+
+
+def _frame_size(feature: dict[str, Any]) -> tuple[int | None, int | None]:
+    """(height, width) of a camera feature.
+
+    The axes are found by name when ``names`` lists them, since older datasets
+    store frames channel first. Without names LeRobot's height-first order holds.
+    """
+    shape = feature.get("shape") or []
+    if len(shape) != 3:
+        return None, None
+    names = feature.get("names")
+    if isinstance(names, list) and "height" in names and "width" in names:
+        return int(shape[names.index("height")]), int(shape[names.index("width")])
+    return int(shape[0]), int(shape[1])
+
+
+def camera_features(info: dict[str, Any]) -> list[CameraFeature]:
+    """Every camera in ``info``, sorted by name."""
+    cameras = []
+    for key, feature in (info.get("features") or {}).items():
+        if not isinstance(feature, dict) or feature.get("dtype") not in _CAMERA_DTYPES:
+            continue
+        height, width = _frame_size(feature)
+        name = key.removeprefix(CAMERA_KEY_PREFIX) or key
+        cameras.append(CameraFeature(name, key, feature["dtype"], height, width))
+    return sorted(cameras, key=lambda c: c.name)
+
+
+def list_cameras(dataset_dir: Path) -> list[CameraFeature]:
+    """Every camera of the dataset at ``dataset_dir``, sorted by name."""
+    return camera_features(read_info(dataset_dir))
+
+
+def find_camera(dataset_dir: Path, name: str | None, *, dtype: str | None = None) -> CameraFeature:
+    """The camera called ``name``, or the first one (of ``dtype``, if given) when it is None."""
+    cameras = [c for c in list_cameras(dataset_dir) if dtype is None or c.dtype == dtype]
+    if name is None:
+        if not cameras:
+            kind = f"{dtype} " if dtype else ""
+            raise EpisodeNotFoundError(f"No {kind}cameras in {dataset_dir.name}")
+        return cameras[0]
+    camera = next((c for c in cameras if c.name == name), None)
+    if camera is None:
+        raise EpisodeNotFoundError(f"Camera {name!r} not in {[c.name for c in cameras]}")
+    return camera
 
 
 # ── episode index ───────────────────────────────────────────────────────────
@@ -174,12 +237,12 @@ def read_episode_index(dataset_dir: Path) -> list[EpisodeIndexRow]:
 
     info = read_info(dataset_dir)
     fps = float(info.get("fps") or 0.0)
-    cameras = list_cameras(dataset_dir)
-    # The window is read from the first camera so the listing is stable
+    videos = [c for c in camera_features(info) if c.dtype == "video"]
+    # The window is read from the first video camera so the listing is stable
     # regardless of camera; in practice every camera shares the same window.
-    cam = cameras[0] if cameras else None
-    from_col = f"videos/{VIDEO_KEY_PREFIX}{cam}/from_timestamp" if cam else None
-    to_col = f"videos/{VIDEO_KEY_PREFIX}{cam}/to_timestamp" if cam else None
+    cam = videos[0] if videos else None
+    from_col = f"videos/{cam.key}/from_timestamp" if cam else None
+    to_col = f"videos/{cam.key}/to_timestamp" if cam else None
 
     rows: list[EpisodeIndexRow] = []
     for f in sorted(eps_dir.rglob("*.parquet")):
@@ -263,8 +326,12 @@ class EpisodeVideoLocation:
     to_timestamp: float | None = None
 
 
+def _video_path(dataset_dir: Path, camera: CameraFeature, chunk: int, file_index: int) -> Path:
+    return dataset_dir / "videos" / camera.key / f"chunk-{chunk:03d}" / f"file-{file_index:03d}.mp4"
+
+
 def _locate_via_meta(
-    dataset_dir: Path, episode_idx: int, camera: str, fps: float
+    dataset_dir: Path, episode_idx: int, camera: CameraFeature, fps: float
 ) -> EpisodeVideoLocation | None:
     import pyarrow.parquet as pq
 
@@ -272,7 +339,7 @@ def _locate_via_meta(
     if not eps_dir.is_dir():
         return None
 
-    base = f"videos/{VIDEO_KEY_PREFIX}{camera}"
+    base = f"videos/{camera.key}"
     chunk_col, file_col = f"{base}/chunk_index", f"{base}/file_index"
     from_col, to_col = f"{base}/from_timestamp", f"{base}/to_timestamp"
 
@@ -295,17 +362,11 @@ def _locate_via_meta(
             chunk = int(t[chunk_col][i]) if chunk_col in t else 0
             file_idx = int(t[file_col][i]) if file_col in t else episode_idx
             return EpisodeVideoLocation(
-                camera=camera,
+                camera=camera.name,
                 chunk=chunk,
                 file_index=file_idx,
                 episode_idx=episode_idx,
-                path=(
-                    dataset_dir
-                    / "videos"
-                    / f"{VIDEO_KEY_PREFIX}{camera}"
-                    / f"chunk-{chunk:03d}"
-                    / f"file-{file_idx:03d}.mp4"
-                ),
+                path=_video_path(dataset_dir, camera, chunk, file_idx),
                 fps=fps,
                 from_timestamp=_maybe_float(t[from_col][i]) if from_col in t else None,
                 to_timestamp=_maybe_float(t[to_col][i]) if to_col in t else None,
@@ -313,10 +374,10 @@ def _locate_via_meta(
     return None
 
 
-def _resolve_action_file(dataset_dir: Path, episode_idx: int) -> Path | None:
+def _resolve_data_file(dataset_dir: Path, episode_idx: int) -> Path | None:
     """Which ``data/chunk-N/file-M.parquet`` holds this episode's frames.
 
-    The episodes meta pins the chunk/file for the action stream the same way it
+    The episodes meta pins the chunk/file for the frame data the same way it
     does for video. Older datasets don't, so fall back to the single-file layout.
     """
     import pyarrow.parquet as pq
@@ -358,7 +419,7 @@ def load_episode_actions(dataset_dir: Path, episode_idx: int) -> list[list[float
     """
     import pyarrow.parquet as pq
 
-    file_path = _resolve_action_file(dataset_dir, episode_idx)
+    file_path = _resolve_data_file(dataset_dir, episode_idx)
     if file_path is None:
         raise EpisodeNotFoundError(f"No data parquet for episode {episode_idx}")
     try:
@@ -394,17 +455,17 @@ def episode_motion_trace(dataset_dir: Path, episode_idx: int) -> list[float]:
 
 
 def _locate_fallback(
-    dataset_dir: Path, episode_idx: int, camera: str, fps: float
+    dataset_dir: Path, episode_idx: int, camera: CameraFeature, fps: float
 ) -> EpisodeVideoLocation | None:
     """Pre-packing layouts: one mp4 per episode, no time window."""
-    cam_dir = dataset_dir / "videos" / f"{VIDEO_KEY_PREFIX}{camera}"
+    cam_dir = dataset_dir / "videos" / camera.key
     for candidate in (
         cam_dir / "chunk-000" / f"file-{episode_idx:03d}.mp4",
         cam_dir / f"episode_{episode_idx:06d}.mp4",
     ):
         if candidate.exists():
             return EpisodeVideoLocation(
-                camera=camera,
+                camera=camera.name,
                 chunk=0,
                 file_index=episode_idx,
                 episode_idx=episode_idx,
@@ -415,20 +476,14 @@ def _locate_fallback(
 
 
 def resolve_video_file(dataset_dir: Path, camera: str, chunk: int, file_index: int) -> Path:
-    """The mp4 at ``videos/observation.images.<camera>/chunk-N/file-M.mp4``.
+    """The mp4 at ``videos/<camera feature key>/chunk-N/file-M.mp4``.
 
     ``chunk``/``file_index`` are ints, so the path can't escape the dataset; the
-    camera is checked against the declared video features rather than
+    camera is looked up among the declared video features rather than
     interpolated blind.
     """
-    if camera not in list_cameras(dataset_dir):
-        raise EpisodeNotFoundError(f"Camera {camera!r} not in this dataset")
-    path = (
-        dataset_dir
-        / "videos"
-        / f"{VIDEO_KEY_PREFIX}{camera}"
-        / f"chunk-{int(chunk):03d}"
-        / f"file-{int(file_index):03d}.mp4"
+    path = _video_path(
+        dataset_dir, find_camera(dataset_dir, camera, dtype="video"), int(chunk), int(file_index)
     )
     if not path.is_file():
         raise EpisodeNotFoundError(f"No video at {path.name} for camera {camera!r}")
@@ -438,22 +493,95 @@ def resolve_video_file(dataset_dir: Path, camera: str, chunk: int, file_index: i
 def locate_episode_video(
     dataset_dir: Path, episode_idx: int, *, camera: str | None = None
 ) -> EpisodeVideoLocation:
-    """Resolve the mp4 (and time window) holding ``episode_idx`` for one camera."""
-    info = read_info(dataset_dir)
-    fps = float(info.get("fps") or 0.0)
-    cameras = list_cameras(dataset_dir)
-    if not cameras:
-        raise EpisodeNotFoundError(f"No camera videos in {dataset_dir.name}")
-    cam = camera or cameras[0]
-    if cam not in cameras:
-        raise EpisodeNotFoundError(f"Camera {cam!r} not in {cameras}")
+    """Resolve the mp4 (and time window) holding ``episode_idx`` for one video camera."""
+    fps = float(read_info(dataset_dir).get("fps") or 0.0)
+    cam = find_camera(dataset_dir, camera, dtype="video")
 
     location = _locate_via_meta(dataset_dir, episode_idx, cam, fps) or _locate_fallback(
         dataset_dir, episode_idx, cam, fps
     )
     if location is None or not location.path.exists():
-        raise EpisodeNotFoundError(f"Episode {episode_idx} for camera {cam!r} not found on disk")
+        raise EpisodeNotFoundError(f"Episode {episode_idx} for camera {cam.name!r} not found on disk")
     return location
+
+
+# ── image cameras ───────────────────────────────────────────────────────────
+
+
+def _stored_image_bytes(dataset_dir: Path, cell: Any) -> bytes | None:
+    """Encoded bytes of one image cell: ``{"bytes", "path"}`` as ``datasets.Image`` stores it.
+
+    LeRobot embeds the bytes when it saves an episode; a cell that only names a
+    file is read from inside the dataset, never from a path that leaves it.
+    """
+    if not isinstance(cell, dict):
+        return None
+    if cell.get("bytes"):
+        return cell["bytes"]
+    if not cell.get("path"):
+        return None
+    root = dataset_dir.resolve()
+    path = (root / cell["path"]).resolve()
+    if root not in path.parents or not path.is_file():
+        return None
+    return path.read_bytes()
+
+
+def _to_png(img, max_width: int | None) -> bytes:
+    """``img`` (PIL) as PNG bytes, shrunk to ``max_width`` when it is wider."""
+    from PIL import Image
+
+    # max_width <= 0 is a no-op rather than a PIL ValueError from resize.
+    if max_width and max_width > 0 and img.width > max_width:
+        height = max(1, round(img.height * max_width / img.width))
+        img = img.resize((max_width, height), Image.BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def extract_image_frames(
+    dataset_dir: Path,
+    episode_idx: int,
+    camera: CameraFeature,
+    frame_indices: list[int],
+    *,
+    max_width: int | None = None,
+) -> list[tuple[int, bytes]]:
+    """PNGs of an image camera's episode-relative frames, read from the data parquet.
+
+    Frames are numbered by their order within the episode, as the action stream
+    is. Returns ``(frame_index, png)`` pairs for the frames that exist and decode.
+    """
+    import pyarrow.parquet as pq
+    from PIL import Image
+
+    file_path = _resolve_data_file(dataset_dir, episode_idx)
+    if file_path is None:
+        raise EpisodeNotFoundError(f"No data parquet for episode {episode_idx}")
+    try:
+        table = pq.read_table(
+            file_path,
+            columns=["episode_index", camera.key],
+            filters=[("episode_index", "=", episode_idx)],
+        )
+    except Exception as e:
+        raise EpisodeNotFoundError(f"Could not read {camera.key!r} from {file_path.name}: {e}") from e
+
+    cells = table[camera.key].to_pylist()
+    out: list[tuple[int, bytes]] = []
+    for idx in sorted({int(i) for i in frame_indices}):
+        if not 0 <= idx < len(cells):
+            continue
+        data = _stored_image_bytes(dataset_dir, cells[idx])
+        if data is None:
+            continue
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                out.append((idx, _to_png(img.convert("RGB"), max_width)))
+        except Exception as e:
+            logger.warning(f"Skipping undecodable frame {idx} of {camera.key} in episode {episode_idx}: {e}")
+    return out
 
 
 # ── decoding ────────────────────────────────────────────────────────────────
@@ -501,7 +629,6 @@ def extract_frame_png(
     length check (which a row with no usable ``length`` never reaches).
     """
     import av
-    from PIL import Image
 
     if frame_index < 0:
         raise EpisodeNotFoundError(f"Frame {frame_index} out of range")
@@ -523,14 +650,7 @@ def extract_frame_png(
     except Exception as e:
         raise EpisodeNotFoundError(f"Could not decode {location.path.name}: {e}") from e
 
-    # max_width <= 0 is a no-op rather than a PIL ValueError from resize.
-    if max_width and max_width > 0 and img.width > max_width:
-        height = max(1, round(img.height * max_width / img.width))
-        img = img.resize((max_width, height), Image.BILINEAR)
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+    return _to_png(img, max_width)
 
 
 def extract_thumbnails(

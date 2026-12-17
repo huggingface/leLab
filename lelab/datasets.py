@@ -576,12 +576,12 @@ def handle_list_episodes(repo_id: str) -> dict[str, Any]:
             "message": f"{repo_id} has no episode index: the recording was interrupted before it finished writing.",
         }
 
-    # Video features are shaped [height, width, channels]. Recording more
-    # episodes must reuse these resolutions, as inference reuses a checkpoint's.
-    image_features = {}
-    for name in cameras:
-        height, width, _channels = info["features"][f"{episode_media.VIDEO_KEY_PREFIX}{name}"]["shape"]
-        image_features[name] = {"height": height, "width": width}
+    # Recording more episodes must reuse these resolutions, as inference reuses a checkpoint's.
+    image_features = {
+        cam.name: {"height": cam.height, "width": cam.width}
+        for cam in cameras
+        if cam.height is not None and cam.width is not None
+    }
 
     return {
         "success": True,
@@ -606,9 +606,10 @@ def handle_list_episodes(repo_id: str) -> dict[str, Any]:
 def handle_episode_detail(repo_id: str, episode_index: int) -> dict[str, Any]:
     """One episode: its per-camera video windows, plus neighbours for paging.
 
-    Each camera reports its own ``from_timestamp``. They agree in practice, but
-    the player must not assume that — a secondary camera is synced by mapping
-    through *its own* offset, not by copying the driver's ``currentTime``.
+    Each video camera reports its own ``from_timestamp``. They agree in practice,
+    but the player must not assume that — a secondary camera is synced by
+    mapping through *its own* offset, not by copying the driver's ``currentTime``.
+    An image camera has no video: the player shows its frames one by one.
     """
     try:
         dataset_dir = episode_media.resolve_dataset_dir(repo_id)
@@ -626,14 +627,27 @@ def handle_episode_detail(repo_id: str, episode_index: int) -> dict[str, Any]:
 
     cameras: list[dict[str, Any]] = []
     for cam in episode_media.list_cameras(dataset_dir):
+        if cam.dtype == "image":
+            cameras.append(
+                {
+                    "name": cam.name,
+                    "kind": "image",
+                    "from_timestamp": None,
+                    "to_timestamp": None,
+                    "chunk": None,
+                    "file_index": None,
+                }
+            )
+            continue
         try:
-            loc = episode_media.locate_episode_video(dataset_dir, episode_index, camera=cam)
+            loc = episode_media.locate_episode_video(dataset_dir, episode_index, camera=cam.name)
         except episode_media.EpisodeNotFoundError as e:
-            logger.warning(f"{repo_id} ep{episode_index}: camera {cam} unavailable: {e}")
+            logger.warning(f"{repo_id} ep{episode_index}: camera {cam.name} unavailable: {e}")
             continue
         cameras.append(
             {
-                "name": cam,
+                "name": cam.name,
+                "kind": "video",
                 "from_timestamp": loc.from_timestamp,
                 "to_timestamp": loc.to_timestamp,
                 "chunk": loc.chunk,
@@ -677,7 +691,15 @@ def load_episode_frame_png(
             f"Frame {frame_index} out of range for episode {episode_index}"
             + (f" (length {row.length})" if row and row.length else "")
         )
-    location = episode_media.locate_episode_video(dataset_dir, episode_index, camera=camera)
+    cam = episode_media.find_camera(dataset_dir, camera)
+    if cam.dtype == "image":
+        frames = episode_media.extract_image_frames(
+            dataset_dir, episode_index, cam, [frame_index], max_width=max_width
+        )
+        if not frames:
+            raise episode_media.EpisodeNotFoundError(f"No {cam.name} image at frame {frame_index}")
+        return frames[0][1]
+    location = episode_media.locate_episode_video(dataset_dir, episode_index, camera=cam.name)
     return episode_media.extract_frame_png(location, frame_index, max_width=max_width)
 
 
@@ -687,7 +709,12 @@ def handle_episode_thumbnails(
     """``count`` evenly-spaced thumbnails for the film strip, decoded in one pass."""
     try:
         dataset_dir = episode_media.resolve_dataset_dir(repo_id)
-        location = episode_media.locate_episode_video(dataset_dir, episode_index, camera=camera)
+        cam = episode_media.find_camera(dataset_dir, camera)
+        location = (
+            None
+            if cam.dtype == "image"
+            else episode_media.locate_episode_video(dataset_dir, episode_index, camera=cam.name)
+        )
         rows = episode_media.read_episode_index(dataset_dir)
     except (episode_media.DatasetNotFoundError, episode_media.EpisodeNotFoundError) as e:
         return {"success": False, "message": str(e)}
@@ -707,14 +734,18 @@ def handle_episode_thumbnails(
     try:
         # (frame_index, png) pairs — a frame that fails to decode is absent, not
         # a positional gap, so the surviving tiles keep their true frame labels.
-        thumbnails = episode_media.extract_thumbnails(location, indices)
+        thumbnails = (
+            episode_media.extract_image_frames(dataset_dir, episode_index, cam, indices, max_width=160)
+            if location is None
+            else episode_media.extract_thumbnails(location, indices)
+        )
     except episode_media.EpisodeNotFoundError as e:
         return {"success": False, "message": str(e)}
 
     return {
         "success": True,
         "episode_index": episode_index,
-        "camera": location.camera,
+        "camera": cam.name,
         "thumbnails": [
             {
                 "frame_index": idx,
