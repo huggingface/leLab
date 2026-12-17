@@ -16,6 +16,8 @@ modes, and the start/stop paths that never move the arm."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 
@@ -99,6 +101,8 @@ def test_start_replay_reports_connection_failure(monkeypatch: pytest.MonkeyPatch
     followers = []
 
     class _Follower:
+        action_features = {"gripper.pos": float}
+
         def __init__(self, config) -> None:
             self.bus = _Bus()
             self.disconnected = False
@@ -114,6 +118,43 @@ def test_start_replay_reports_connection_failure(monkeypatch: pytest.MonkeyPatch
     assert result["success"] is False
     assert "/dev/follower" in result["message"]
     assert followers[0].disconnected is True
+    assert replay.replay_active is False
+
+
+def test_action_names_accept_grouped_names() -> None:
+    from lelab.replay import _action_names
+
+    assert _action_names({"features": {"action": {"names": ["a.pos", "b.pos"]}}}) == ["a.pos", "b.pos"]
+    # lerobot/pusht and other older datasets group the names under an axis.
+    grouped = {"features": {"action": {"names": {"motors": ["motor_0", "motor_1"]}}}}
+    assert _action_names(grouped) == ["motor_0", "motor_1"]
+    with pytest.raises(ValueError):
+        _action_names({"features": {"action": {"names": None}}})
+
+
+def test_start_replay_refuses_actions_of_another_robot(monkeypatch: pytest.MonkeyPatch) -> None:
+    import lelab.replay as replay
+
+    monkeypatch.setattr(replay, "_episode_actions", lambda repo_id, episode: ([{"motor_0": 0.0}], 10))
+    monkeypatch.setattr(replay, "setup_follower_calibration_file", lambda config: "follower")
+    connected = []
+
+    class _Follower:
+        action_features = {"gripper.pos": float}
+
+        def __init__(self, config) -> None:
+            self.bus = SimpleNamespace(connect=lambda: connected.append(True))
+
+        def disconnect(self) -> None:
+            pass
+
+    monkeypatch.setattr(replay, "SO101Follower", _Follower)
+
+    result = replay.handle_start_replay(_replay_request())
+
+    assert result["success"] is False
+    assert "gripper.pos" in result["message"]
+    assert connected == []
     assert replay.replay_active is False
 
 

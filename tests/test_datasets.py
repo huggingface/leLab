@@ -22,7 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from .test_episode_media import _write_dataset
+from .test_episode_media import _write_dataset, _write_image_dataset
 
 
 @pytest.fixture
@@ -775,6 +775,80 @@ def test_episode_detail_reports_neighbours(client: TestClient, browsable_dataset
     assert body["prev_episode"] == 0
     assert body["next_episode"] == 2
     assert {c["name"] for c in body["cameras"]} == {"top", "wrist"}
+
+
+def test_episode_detail_reports_camera_kinds(client: TestClient, browsable_dataset: str) -> None:
+    body = client.get("/dataset-episode", params={"repo_id": browsable_dataset, "episode_index": 0}).json()
+    assert {c["kind"] for c in body["cameras"]} == {"video"}
+
+
+def test_browsing_a_camera_without_the_images_prefix(client: TestClient, tmp_lerobot_home: Path) -> None:
+    """lerobot/pusht names its only camera `observation.image`."""
+    _write_dataset(
+        tmp_lerobot_home,
+        "lerobot/pusht",
+        episodes=[(0, 4), (1, 6)],
+        cameras=("observation.image",),
+        prefix="",
+    )
+    params = {"repo_id": "lerobot/pusht"}
+
+    listing = client.get("/dataset-episodes", params=params).json()
+    assert listing["image_features"] == {"observation.image": {"height": 24, "width": 32}}
+
+    detail = client.get("/dataset-episode", params={**params, "episode_index": 1}).json()
+    [camera] = detail["cameras"]
+    assert camera["name"] == "observation.image"
+    assert camera["kind"] == "video"
+    assert camera["from_timestamp"] == pytest.approx(0.4)
+
+    video = client.get(
+        "/dataset-video", params={**params, "camera": "observation.image", "chunk": 0, "file": 0}
+    )
+    assert video.status_code == 200
+    frame = client.get("/dataset-frame", params={**params, "episode_index": 1, "frame_index": 2})
+    assert frame.content[:4] == b"\x89PNG"
+    strip = client.get("/dataset-thumbnails", params={**params, "episode_index": 1, "count": 3}).json()
+    assert strip["camera"] == "observation.image"
+    assert len(strip["thumbnails"]) == 3
+
+
+def test_browsing_an_image_camera(client: TestClient, tmp_lerobot_home: Path) -> None:
+    """Frames of a camera with dtype `image` live in the data parquet, not in an mp4."""
+    _write_image_dataset(tmp_lerobot_home, "acme/images", episodes=[(0, 3), (1, 5)])
+    params = {"repo_id": "acme/images"}
+
+    listing = client.get("/dataset-episodes", params=params).json()
+    assert listing["image_features"] == {"top": {"height": 24, "width": 32}}
+    assert [e["tasks"] for e in listing["episodes"]] == [[], []]
+
+    detail = client.get("/dataset-episode", params={**params, "episode_index": 1}).json()
+    assert detail["cameras"] == [
+        {
+            "name": "top",
+            "kind": "image",
+            "from_timestamp": None,
+            "to_timestamp": None,
+            "chunk": None,
+            "file_index": None,
+        }
+    ]
+
+    frame = client.get(
+        "/dataset-frame", params={**params, "episode_index": 1, "camera": "top", "frame_index": 3}
+    )
+    assert frame.status_code == 200
+    assert frame.content[:4] == b"\x89PNG"
+    past_end = client.get("/dataset-frame", params={**params, "episode_index": 1, "frame_index": 5})
+    assert past_end.status_code == 404
+
+    strip = client.get("/dataset-thumbnails", params={**params, "episode_index": 1, "count": 3}).json()
+    assert strip["success"] is True
+    assert [t["frame_index"] for t in strip["thumbnails"]] == [0, 2, 4]
+
+    # An image camera has no mp4 to serve.
+    video = client.get("/dataset-video", params={**params, "camera": "top", "chunk": 0, "file": 0})
+    assert video.status_code == 404
 
 
 def test_episode_detail_unknown_episode(client: TestClient, browsable_dataset: str) -> None:

@@ -35,12 +35,13 @@ def _write_dataset(
     fps: int = 10,
     dof: int = 3,
     packed: bool = True,
+    prefix: str = "observation.images.",
 ) -> Path:
     """Write a minimal but real v3.0 dataset. Returns its directory.
 
     ``packed=True`` puts every episode in one mp4 with from/to windows (the
     modern layout); ``packed=False`` omits the windows so the fallback path is
-    exercised.
+    exercised. Each camera's feature key is ``prefix`` + its name.
     """
     import av
     import numpy as np
@@ -51,7 +52,7 @@ def _write_dataset(
     (d / "meta" / "episodes" / "chunk-000").mkdir(parents=True)
     (d / "data" / "chunk-000").mkdir(parents=True)
 
-    features = {f"observation.images.{c}": {"dtype": "video", "shape": [24, 32, 3]} for c in cameras}
+    features = {f"{prefix}{c}": {"dtype": "video", "shape": [24, 32, 3]} for c in cameras}
     features["action"] = {"dtype": "float32", "shape": [dof]}
     (d / "meta" / "info.json").write_text(
         __import__("json").dumps(
@@ -68,7 +69,7 @@ def _write_dataset(
 
     total = sum(n for _, n in episodes)
     for cam in cameras:
-        vdir = d / "videos" / f"observation.images.{cam}" / "chunk-000"
+        vdir = d / "videos" / f"{prefix}{cam}" / "chunk-000"
         vdir.mkdir(parents=True)
         with av.open(str(vdir / "file-000.mp4"), "w") as c:
             s = c.add_stream("libx264", rate=fps)
@@ -82,11 +83,11 @@ def _write_dataset(
     # Episode metadata: windows laid end to end, matching how episodes are packed.
     meta: dict[str, list] = {"episode_index": [], "length": [], "tasks": []}
     for cam in cameras:
-        meta[f"videos/observation.images.{cam}/chunk_index"] = []
-        meta[f"videos/observation.images.{cam}/file_index"] = []
+        meta[f"videos/{prefix}{cam}/chunk_index"] = []
+        meta[f"videos/{prefix}{cam}/file_index"] = []
         if packed:
-            meta[f"videos/observation.images.{cam}/from_timestamp"] = []
-            meta[f"videos/observation.images.{cam}/to_timestamp"] = []
+            meta[f"videos/{prefix}{cam}/from_timestamp"] = []
+            meta[f"videos/{prefix}{cam}/to_timestamp"] = []
     meta["data/chunk_index"] = []
     meta["data/file_index"] = []
 
@@ -98,11 +99,11 @@ def _write_dataset(
         meta["data/chunk_index"].append(0)
         meta["data/file_index"].append(0)
         for cam in cameras:
-            meta[f"videos/observation.images.{cam}/chunk_index"].append(0)
-            meta[f"videos/observation.images.{cam}/file_index"].append(0)
+            meta[f"videos/{prefix}{cam}/chunk_index"].append(0)
+            meta[f"videos/{prefix}{cam}/file_index"].append(0)
             if packed:
-                meta[f"videos/observation.images.{cam}/from_timestamp"].append(cursor)
-                meta[f"videos/observation.images.{cam}/to_timestamp"].append(cursor + n / fps)
+                meta[f"videos/{prefix}{cam}/from_timestamp"].append(cursor)
+                meta[f"videos/{prefix}{cam}/to_timestamp"].append(cursor + n / fps)
         cursor += n / fps
     pq.write_table(pa.table(meta), d / "meta" / "episodes" / "chunk-000" / "file-000.parquet")
 
@@ -114,6 +115,68 @@ def _write_dataset(
             act_col.append([float(i)] * dof)
     pq.write_table(
         pa.table({"episode_index": ep_col, "action": act_col}),
+        d / "data" / "chunk-000" / "file-000.parquet",
+    )
+    return d
+
+
+def _png(value: int, size: tuple[int, int] = (32, 24)) -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", size, (value, value, value)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _write_image_dataset(
+    root: Path,
+    repo_id: str,
+    *,
+    episodes: list[tuple[int, int]],
+    key: str = "observation.images.top",
+    fps: int = 10,
+) -> Path:
+    """A v3.0 dataset whose one camera has dtype ``image``: PNGs in the data parquet.
+
+    Its episodes parquet has no ``tasks`` column, as in datasets recorded without one.
+    Frame ``i`` of every episode is filled with grey level ``10 * i``.
+    """
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    d = root / repo_id
+    (d / "meta" / "episodes" / "chunk-000").mkdir(parents=True)
+    (d / "data" / "chunk-000").mkdir(parents=True)
+    features = {
+        key: {"dtype": "image", "shape": [3, 24, 32], "names": ["channels", "height", "width"]},
+        "action": {"dtype": "float32", "shape": [2]},
+    }
+    info = {"codebase_version": "v3.0", "fps": fps, "total_episodes": len(episodes), "features": features}
+    (d / "meta" / "info.json").write_text(json.dumps(info))
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": [ep for ep, _ in episodes],
+                "length": [n for _, n in episodes],
+                "data/chunk_index": [0] * len(episodes),
+                "data/file_index": [0] * len(episodes),
+            }
+        ),
+        d / "meta" / "episodes" / "chunk-000" / "file-000.parquet",
+    )
+    rows = [(ep, i) for ep, n in episodes for i in range(n)]
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": [ep for ep, _ in rows],
+                "action": [[float(i), 0.0] for _, i in rows],
+                key: [{"bytes": _png(10 * i), "path": f"frame_{i:06d}.png"} for _, i in rows],
+            }
+        ),
         d / "data" / "chunk-000" / "file-000.parquet",
     )
     return d
@@ -150,11 +213,41 @@ def test_resolve_dataset_dir_rejects_non_dataset(tmp_lerobot_home: Path) -> None
         resolve_dataset_dir("not-a-dataset")
 
 
-def test_list_cameras_only_returns_video_features(dataset: str) -> None:
+def test_list_cameras_only_returns_camera_features(dataset: str) -> None:
     from lelab.episode_media import list_cameras, resolve_dataset_dir
 
-    # `action` is a feature too, but it isn't a video and must not appear.
-    assert list_cameras(resolve_dataset_dir(dataset)) == ["top", "wrist"]
+    # `action` is a feature too, but it isn't a camera and must not appear.
+    cameras = list_cameras(resolve_dataset_dir(dataset))
+    assert [(c.name, c.key, c.dtype) for c in cameras] == [
+        ("top", "observation.images.top", "video"),
+        ("wrist", "observation.images.wrist", "video"),
+    ]
+
+
+def test_camera_features_come_from_dtype_not_key() -> None:
+    from lelab.episode_media import CameraFeature, camera_features
+
+    info = {
+        "features": {
+            # lerobot/pusht's only camera: no `observation.images.` prefix.
+            "observation.image": {
+                "dtype": "video",
+                "shape": [96, 96, 3],
+                "names": ["height", "width", "channel"],
+            },
+            "observation.images.wrist": {
+                "dtype": "image",
+                "shape": [3, 480, 640],
+                "names": ["channels", "height", "width"],
+            },
+            "observation.images.notacamera": {"dtype": "float32", "shape": [2]},
+            "observation.state": {"dtype": "float32", "shape": [2]},
+        }
+    }
+    assert camera_features(info) == [
+        CameraFeature("observation.image", "observation.image", "video", 96, 96),
+        CameraFeature("wrist", "observation.images.wrist", "image", 480, 640),
+    ]
 
 
 # ── episode index ───────────────────────────────────────────────────────────
@@ -283,6 +376,40 @@ def test_locate_episode_video_defaults_to_first_camera(dataset: str) -> None:
     from lelab.episode_media import locate_episode_video, resolve_dataset_dir
 
     assert locate_episode_video(resolve_dataset_dir(dataset), 0).camera == "top"
+
+
+def test_locate_episode_video_without_the_images_prefix(tmp_lerobot_home: Path) -> None:
+    from lelab.episode_media import (
+        extract_frame_png,
+        locate_episode_video,
+        resolve_dataset_dir,
+        resolve_video_file,
+    )
+
+    _write_dataset(
+        tmp_lerobot_home,
+        "lerobot/pusht",
+        episodes=[(0, 4), (1, 6)],
+        cameras=("observation.image",),
+        prefix="",
+    )
+    d = resolve_dataset_dir("lerobot/pusht")
+    loc = locate_episode_video(d, 1)
+    assert loc.camera == "observation.image"
+    assert loc.path == d / "videos" / "observation.image" / "chunk-000" / "file-000.mp4"
+    assert loc.from_timestamp == pytest.approx(0.4)
+    assert extract_frame_png(loc, 0)[:4] == b"\x89PNG"
+    assert resolve_video_file(d, "observation.image", 0, 0) == loc.path
+
+
+def test_locate_episode_video_refuses_an_image_camera(tmp_lerobot_home: Path) -> None:
+    from lelab.episode_media import EpisodeNotFoundError, locate_episode_video, resolve_dataset_dir
+
+    d = _write_image_dataset(tmp_lerobot_home, "acme/images", episodes=[(0, 3)])
+    with pytest.raises(EpisodeNotFoundError):
+        locate_episode_video(d, 0, camera="top")
+    with pytest.raises(EpisodeNotFoundError):
+        locate_episode_video(resolve_dataset_dir("acme/images"), 0)
 
 
 def test_locate_falls_back_to_unpacked_layout(tmp_lerobot_home: Path) -> None:
@@ -450,3 +577,62 @@ def test_motion_trace_missing_episode(dataset: str) -> None:
 
     with pytest.raises(EpisodeNotFoundError):
         episode_motion_trace(resolve_dataset_dir(dataset), 99)
+
+
+# ── image cameras ───────────────────────────────────────────────────────────
+
+
+def _grey(png: bytes) -> int:
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(png)) as img:
+        return img.convert("L").getpixel((0, 0))
+
+
+def test_read_episode_index_without_video_or_tasks(tmp_lerobot_home: Path) -> None:
+    from lelab.episode_media import read_episode_index
+
+    d = _write_image_dataset(tmp_lerobot_home, "acme/images", episodes=[(0, 3), (1, 5)])
+    rows = read_episode_index(d)
+    assert [(r.episode_idx, r.length, r.tasks) for r in rows] == [(0, 3, ()), (1, 5, ())]
+    assert rows[1].duration_s == pytest.approx(0.5)
+
+
+def test_extract_image_frames_reads_the_episode_from_the_data_parquet(tmp_lerobot_home: Path) -> None:
+    from lelab.episode_media import extract_image_frames, find_camera
+
+    d = _write_image_dataset(tmp_lerobot_home, "acme/images", episodes=[(0, 3), (1, 5)])
+    camera = find_camera(d, "top")
+    frames = extract_image_frames(d, 1, camera, [4, 0, 2, 9, -1])
+    # Frames outside the episode are skipped, not wrapped into another one.
+    assert [idx for idx, _ in frames] == [0, 2, 4]
+    assert [_grey(png) for _, png in frames] == [0, 20, 40]
+    assert all(png[:4] == b"\x89PNG" for _, png in frames)
+
+
+def test_extract_image_frames_respects_max_width(tmp_lerobot_home: Path) -> None:
+    import io
+
+    from PIL import Image
+
+    from lelab.episode_media import extract_image_frames, find_camera
+
+    d = _write_image_dataset(tmp_lerobot_home, "acme/images", episodes=[(0, 2)])
+    [(_, png)] = extract_image_frames(d, 0, find_camera(d, None), [1], max_width=16)
+    assert Image.open(io.BytesIO(png)).size == (16, 12)
+
+
+def test_stored_image_bytes_reads_paths_only_inside_the_dataset(tmp_path: Path) -> None:
+    from lelab.episode_media import _stored_image_bytes
+
+    (tmp_path / "ds" / "images").mkdir(parents=True)
+    (tmp_path / "ds" / "images" / "f.png").write_bytes(b"inside")
+    (tmp_path / "secret.png").write_bytes(b"outside")
+    d = tmp_path / "ds"
+    assert _stored_image_bytes(d, {"bytes": b"embedded", "path": "images/f.png"}) == b"embedded"
+    assert _stored_image_bytes(d, {"bytes": None, "path": "images/f.png"}) == b"inside"
+    assert _stored_image_bytes(d, {"bytes": None, "path": "../secret.png"}) is None
+    assert _stored_image_bytes(d, {"bytes": None, "path": str(tmp_path / "secret.png")}) is None
+    assert _stored_image_bytes(d, None) is None
