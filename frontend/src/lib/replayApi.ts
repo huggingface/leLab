@@ -117,3 +117,35 @@ export async function getEpisodeTaskStatus(
     { action: "Task edit status" },
   );
 }
+
+export type DatasetDownloadStatus =
+  | { state: "idle" | "done" }
+  | { state: "downloading"; downloaded_bytes: number; total_bytes: number }
+  | { state: "failed"; error: string | null };
+
+/** Start downloading a Hub dataset into the local cache; resolves once it has started. */
+export async function downloadDataset(
+  baseUrl: string,
+  fetcher: Fetcher,
+  repoId: string,
+): Promise<{ total_bytes: number }> {
+  return apiRequest<{ total_bytes: number }>(baseUrl, fetcher, "/datasets/download", {
+    method: "POST",
+    body: { repo_id: repoId },
+    action: "Download dataset",
+  });
+}
+
+/** Progress of a dataset download; a finished one reports its outcome once. */
+export async function getDatasetDownloadStatus(
+  baseUrl: string,
+  fetcher: Fetcher,
+  repoId: string,
+): Promise<DatasetDownloadStatus> {
+  return apiRequest<DatasetDownloadStatus>(
+    baseUrl,
+    fetcher,
+    `/datasets/download-status?repo_id=${encodeURIComponent(repoId)}`,
+    { action: "Download status" },
+  );
+}

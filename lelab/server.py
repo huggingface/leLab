@@ -37,7 +37,7 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 # Import our custom recording functionality
-from . import camera_reference, datasets as dataset_browser, record as _record
+from . import camera_reference, datasets as dataset_browser, hub_download, record as _record
 
 # Import our custom calibration functionality
 from .calibrate import CalibrationRequest, calibration_manager
@@ -163,6 +163,10 @@ class MoveEpisodesRequest(BaseModel):
     episode_indices: list[Annotated[int, Field(ge=0)]] = Field(min_length=1)
     output_name: str | None = None
     target_repo_id: str | None = None
+
+
+class DownloadDatasetRequest(BaseModel):
+    repo_id: str
 
 
 # Cache for HF Jobs hardware flavors (5-minute TTL)
@@ -482,6 +486,21 @@ def set_episode_task(request: EpisodeTaskRequest):
 def episode_task_status(repo_id: str):
     """Whether queued task edits of a dataset are still being written, and how they ended."""
     return dataset_browser.handle_episode_task_status(repo_id)
+
+
+@app.post("/datasets/download")
+def download_dataset(request: DownloadDatasetRequest):
+    """Start downloading a Hub dataset into the local cache, so it can be browsed and replayed."""
+    try:
+        return hub_download.handle_download_dataset(request.repo_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/datasets/download-status")
+def dataset_download_status(repo_id: str):
+    """Progress of a dataset download; a finished one reports its outcome once."""
+    return hub_download.handle_download_status(repo_id)
 
 
 @app.post("/datasets/move-episodes")
